@@ -138,7 +138,8 @@ def compute_observations(env, env_ids):
     target_rigid_body_idx = \
         self.franka_rigid_body_start_idx[env_ids] + self.num_franka_rigid_bodies + 4
     target_rigid_body_states = self.rigid_body_states[target_rigid_body_idx].view(-1, 13)
-    obj_pos = target_rigid_body_states[:, 0:3] + to_torch([0,0,0.02],device=self.device)
+    obj_pos = target_rigid_body_states[:, 0:3].clone()
+    obj_pos[:, 2] += 0.02
     obj_quat = target_rigid_body_states[:, 3:7]
 
     return torch.cat([
@@ -150,13 +151,25 @@ def compute_observations(env, env_ids):
     ], dim=-1)
 
 
-@torch.jit.script
 def compute_reward(
-    reset_buf: torch.Tensor, progress_buf: torch.Tensor, actions: torch.Tensor, franka_dof_pos: torch.Tensor,
-    franka_lfinger_pos: torch.Tensor, franka_rfinger_pos: torch.Tensor, max_episode_length: float, 
-    tcp_init: torch.Tensor, target_pos: torch.Tensor, drawer_pos: torch.Tensor, obj_init_pos: torch.Tensor, specialized_kwargs: Dict[str,torch.Tensor]
+    reset_buf: torch.Tensor,
+    progress_buf: torch.Tensor,
+    actions: torch.Tensor,
+    franka_dof_pos: torch.Tensor,
+    franka_lfinger_pos: torch.Tensor,
+    franka_rfinger_pos: torch.Tensor,
+    max_episode_length: float,
+    tcp_init: torch.Tensor,
+    target_pos: torch.Tensor,
+    object_states: torch.Tensor,
+    obj_init_pos: torch.Tensor,
+    last_rand_vecs: torch.Tensor,
+    rigid_body_states: torch.Tensor,
+    dof_state: torch.Tensor,
+    rb_start_idx: torch.Tensor,
+    dof_start_idx: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-
+    drawer_pos = object_states[:, 0:3]
     tcp = (franka_lfinger_pos + franka_rfinger_pos) / 2
     TARGET_RADIUS = .025 # changed from .025
 

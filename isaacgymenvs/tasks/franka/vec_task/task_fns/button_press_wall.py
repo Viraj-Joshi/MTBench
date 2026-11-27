@@ -157,7 +157,8 @@ def compute_observations(env, env_ids):
     obj_pos = buttonbox_button_rigid_body_states[:, 0:3].clone()
     obj_quat = buttonbox_button_rigid_body_states[:, 3:7]
 
-    wall_pos = self.root_state_tensor[self.franka_actor_idx[env_ids]+2,:3] + to_torch([0.0,0.0,.075],device=self.device)
+    wall_pos = self.root_state_tensor[self.franka_actor_idx[env_ids]+2,:3].clone()
+    wall_pos[:, 2] += 0.075
     wall_quat = self.root_state_tensor[self.franka_actor_idx[env_ids]+2,3:7]
 
       
@@ -170,13 +171,25 @@ def compute_observations(env, env_ids):
     ], dim=-1)
 
 
-@torch.jit.script
 def compute_reward(
-    reset_buf: torch.Tensor, progress_buf: torch.Tensor, actions: torch.Tensor, franka_dof_pos: torch.Tensor,
-    franka_lfinger_pos: torch.Tensor, franka_rfinger_pos: torch.Tensor, max_episode_length: float, 
-    tcp_init: torch.Tensor, target_pos: torch.Tensor, obj_pos: torch.Tensor, obj_init_pos: torch.Tensor, specialized_kwargs: Dict[str,torch.Tensor]
+    reset_buf: torch.Tensor,
+    progress_buf: torch.Tensor,
+    actions: torch.Tensor,
+    franka_dof_pos: torch.Tensor,
+    franka_lfinger_pos: torch.Tensor,
+    franka_rfinger_pos: torch.Tensor,
+    max_episode_length: float,
+    tcp_init: torch.Tensor,
+    target_pos: torch.Tensor,
+    object_states: torch.Tensor,
+    obj_init_pos: torch.Tensor,
+    last_rand_vecs: torch.Tensor,
+    rigid_body_states: torch.Tensor,
+    dof_state: torch.Tensor,
+    rb_start_idx: torch.Tensor,
+    dof_start_idx: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-
+    obj_pos = object_states[:, 0:3]
     tcp = (franka_lfinger_pos + franka_rfinger_pos) / 2
 
     err = obj_pos - tcp

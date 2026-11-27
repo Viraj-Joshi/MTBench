@@ -140,22 +140,17 @@ def create_envs(
 def compute_observations(env, env_ids):
     self = env
     
-    lid_base_rigid_body_idx = \
-        self.franka_rigid_body_start_idx[env_ids] + self.num_franka_rigid_bodies + 1
-    lid_base_rigid_body_states = self.rigid_body_states[lid_base_rigid_body_idx].view(-1, 13)
-
     # lid gripping site
     obj_rigid_body_idx = \
         self.franka_rigid_body_start_idx[env_ids] + self.num_franka_rigid_bodies + 2
     obj_rigid_body_states = self.rigid_body_states[obj_rigid_body_idx].view(-1, 13)
-    obj_pos = obj_rigid_body_states[:, 0:3] - to_torch([0,0,.01],device=self.device)
+    obj_pos = obj_rigid_body_states[:, 0:3].clone()
+    obj_pos[:, 2] -= 0.01
     obj_rot = obj_rigid_body_states[:, 3:7]
 
     multi_env_ids_int32 = (self.franka_actor_idx[env_ids]+2).flatten().to(dtype=torch.int32)
     box_base_pos = self.root_state_tensor[multi_env_ids_int32,:3]
     box_base_quat = self.root_state_tensor[multi_env_ids_int32,3:7]
-
-    self.specialized_kwargs['box_close']['lid_base_pos'] = lid_base_rigid_body_states[:, 0:3]
 
     return torch.cat([
         obj_pos,
@@ -164,7 +159,6 @@ def compute_observations(env, env_ids):
         box_base_quat
     ], dim=-1)
 
-@torch.jit.script
 def _reward_quat(obj_rot: torch.Tensor) -> torch.Tensor:
     # Ideal upright lid has quat [0, 0, 0, 1]
     # Rather than deal with an angle between quaternions, just approximate:
@@ -173,14 +167,26 @@ def _reward_quat(obj_rot: torch.Tensor) -> torch.Tensor:
     error = torch.norm(error,dim=-1)
     return torch.maximum(1.0 - error / 0.2, torch.zeros_like(error))
 
-@torch.jit.script
 def compute_reward(
-    reset_buf: torch.Tensor, progress_buf: torch.Tensor, actions: torch.Tensor, franka_dof_pos: torch.Tensor,
-    franka_lfinger_pos: torch.Tensor, franka_rfinger_pos: torch.Tensor, max_episode_length: float,
-    tcp_init: torch.Tensor, target_pos: torch.Tensor, lid: torch.Tensor, obj_init_pos: torch.Tensor, specialized_kwargs: Dict[str,torch.Tensor]
+    reset_buf: torch.Tensor,
+    progress_buf: torch.Tensor,
+    actions: torch.Tensor,
+    franka_dof_pos: torch.Tensor,
+    franka_lfinger_pos: torch.Tensor,
+    franka_rfinger_pos: torch.Tensor,
+    max_episode_length: float,
+    tcp_init: torch.Tensor,
+    target_pos: torch.Tensor,
+    object_states: torch.Tensor,
+    obj_init_pos: torch.Tensor,
+    last_rand_vecs: torch.Tensor,
+    rigid_body_states: torch.Tensor,
+    dof_state: torch.Tensor,
+    rb_start_idx: torch.Tensor,
+    dof_start_idx: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-
-    lid_base_pos = specialized_kwargs["lid_base_pos"]
+    lid = object_states[:, 0:3]
+    lid_base_pos = rigid_body_states[rb_start_idx + 17, 0:3]
 
     tcp = (franka_lfinger_pos + franka_rfinger_pos) / 2
     tcp_to_lid = torch.norm(tcp - lid, dim=-1)

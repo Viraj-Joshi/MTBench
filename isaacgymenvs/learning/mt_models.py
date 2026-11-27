@@ -16,6 +16,102 @@ from rl_games.algos_torch.models import BaseModelNetwork
 
     def forward(self, input, task_id, denorm=False, mask=None): """
 
+class _BatchedRMSView:
+    """Compatibility proxy so legacy code indexing `rms[k].eval()` / `rms[k](x)` still works."""
+    def __init__(self, parent, tid: int):
+        self._parent = parent
+        self._tid = int(tid)
+
+    def train(self, mode: bool = True):
+        self._parent.train(mode)
+        return self
+
+    def eval(self):
+        return self.train(False)
+
+    @property
+    def running_mean(self):
+        return self._parent.running_mean[self._tid]
+
+    @property
+    def running_var(self):
+        return self._parent.running_var[self._tid]
+
+    @property
+    def count(self):
+        return self._parent.count[self._tid]
+
+    def __call__(self, x: torch.Tensor, denorm: bool = False):
+        tids = torch.full((x.shape[0],), self._tid, dtype=torch.long, device=x.device)
+        return self._parent(x, tids, denorm=denorm)
+
+
+class BatchedRunningMeanStd(nn.Module):
+    """Vectorized per-task RunningMeanStd with zero Python loops and zero GPU-CPU syncs."""
+    def __init__(self, num_tasks: int, insize, epsilon: float = 1e-5):
+        super().__init__()
+        self.num_tasks = int(num_tasks)
+        self.insize = (insize,) if isinstance(insize, int) else tuple(insize)
+        self.dim = int(self.insize[0])
+        self.epsilon = float(epsilon)
+        self.register_buffer("running_mean", torch.zeros((self.num_tasks, self.dim), dtype=torch.float64))
+        self.register_buffer("running_var", torch.ones((self.num_tasks, self.dim), dtype=torch.float64))
+        self.register_buffer("count", torch.ones((self.num_tasks,), dtype=torch.float64))
+
+    def __len__(self):
+        return self.num_tasks
+
+    def __getitem__(self, idx: int):
+        return _BatchedRMSView(self, idx)
+
+    @torch.no_grad()
+    def update(self, x: torch.Tensor, task_ids: torch.Tensor):
+        tids = task_ids.to(torch.long).view(-1)
+        x64 = x.reshape(tids.shape[0], self.dim).to(torch.float64)
+        T, D = self.num_tasks, self.dim
+
+        batch_count = torch.zeros(T, dtype=torch.float64, device=x.device)
+        batch_count.scatter_add_(0, tids, torch.ones(tids.shape[0], dtype=torch.float64, device=x.device))
+
+        tids_exp = tids.unsqueeze(1).expand(-1, D)
+        batch_sum = torch.zeros((T, D), dtype=torch.float64, device=x.device)
+        batch_sum.scatter_add_(0, tids_exp, x64)
+
+        safe_bc = batch_count.clamp(min=1.0).unsqueeze(1)
+        batch_mean = batch_sum / safe_bc
+
+        centered = x64 - batch_mean[tids]
+        batch_m2 = torch.zeros((T, D), dtype=torch.float64, device=x.device)
+        batch_m2.scatter_add_(0, tids_exp, centered * centered)
+        batch_var = batch_m2 / safe_bc
+
+        bc = batch_count.unsqueeze(1)
+        c = self.count.unsqueeze(1)
+        tot = c + bc
+        delta = batch_mean - self.running_mean
+        new_mean = self.running_mean + delta * bc / tot
+        new_var = (self.running_var * c + batch_var * bc + (delta * delta) * c * bc / tot) / tot
+
+        has_data = batch_count > 0
+        has_data_2d = has_data.unsqueeze(1)
+        self.running_mean.copy_(torch.where(has_data_2d, new_mean, self.running_mean))
+        self.running_var.copy_(torch.where(has_data_2d, new_var, self.running_var))
+        self.count.copy_(torch.where(has_data, self.count + batch_count, self.count))
+
+    @torch.no_grad()
+    def forward(self, x: torch.Tensor, task_ids: torch.Tensor, denorm: bool = False):
+        tids = task_ids.to(torch.long).view(-1)
+        if self.training and not denorm:
+            self.update(x, tids)
+        mean = self.running_mean[tids].float()
+        var = self.running_var[tids].float()
+        if denorm:
+            y = torch.clamp(x, min=-5.0, max=5.0)
+            return torch.sqrt(var + self.epsilon) * y + mean
+        y = (x - mean) / torch.sqrt(var + self.epsilon)
+        return torch.clamp(y, min=-5.0, max=5.0)
+
+
 class MTModelNetwork(nn.Module):
     def __init__(self, obs_shape, normalize_value, normalize_input, value_size, task_embedding_dim, num_policies=0):
         nn.Module.__init__(self)
@@ -29,21 +125,21 @@ class MTModelNetwork(nn.Module):
 
         self.true_obs_dim = obs_dim - self.task_embedding_dim - self.num_policies
         if normalize_value:
-            self.value_mean_stds = nn.ModuleList([RunningMeanStd((self.value_size,)) for _ in range(task_embedding_dim)])
+            self.value_mean_stds = BatchedRunningMeanStd(task_embedding_dim, (self.value_size,))
         if normalize_input:
             if isinstance(obs_shape, dict):
                 self.running_mean_stds = nn.ModuleList([RunningMeanStdObs(self.true_obs_dim) for _ in range(task_embedding_dim)])
             else:
-                self.running_mean_stds = nn.ModuleList([RunningMeanStd(self.true_obs_dim) for _ in range(task_embedding_dim)])
+                self.running_mean_stds = BatchedRunningMeanStd(task_embedding_dim, self.true_obs_dim)
 
     def norm_obs(self, observation, task_indices, norm_task_indices=None):
         if observation.shape[0] != task_indices.shape[0]:
             raise ValueError(f"number of observations {observation.shape[0]} does not match number of task indices {task_indices.shape[0]}")
 
-        task_indices = task_indices.squeeze(-1)
+        task_indices = task_indices.squeeze(-1).to(torch.long)
         if norm_task_indices is None:
             norm_task_indices = task_indices
-        norm_task_indices = norm_task_indices.view(-1)
+        norm_task_indices = norm_task_indices.view(-1).to(torch.long)
 
         one_hot_tasks = torch.nn.functional.one_hot(task_indices, num_classes=self.task_embedding_dim).float() # (B, num_tasks)
 
@@ -53,15 +149,10 @@ class MTModelNetwork(nn.Module):
 
         if self.normalize_input:
             with torch.no_grad():
-                current_mean = torch.zeros_like(true_obs)
-                current_var = torch.ones_like(true_obs)
-                # normalize task observation by what task is actually running (norm task indices), not what task we want to condition on (task_indices)
-                for tid in torch.unique(norm_task_indices):
-                    idx = (norm_task_indices == tid).nonzero(as_tuple=False).view(-1)
-                    if self.running_mean_stds.training:
-                        self.running_mean_stds[tid.item()](true_obs[idx])
-                    current_mean[idx] = self.running_mean_stds[tid.item()].running_mean.float()
-                    current_var[idx] = self.running_mean_stds[tid.item()].running_var.float()
+                if self.running_mean_stds.training:
+                    self.running_mean_stds.update(true_obs, norm_task_indices)
+                current_mean = self.running_mean_stds.running_mean[norm_task_indices].float()
+                current_var = self.running_mean_stds.running_var[norm_task_indices].float()
                 normalized_obs = (true_obs - current_mean) / (current_var + 1e-8).sqrt()
                 return torch.cat([normalized_obs, one_hot_tasks, policy_oh], dim=1)
         else:
@@ -69,12 +160,8 @@ class MTModelNetwork(nn.Module):
 
     def denorm_value(self, value, task_indices):
         with torch.no_grad():
-            # return self.value_mean_std(value, denorm=True) if self.normalize_value else value
             if self.normalize_value:
-                for tid in torch.unique(task_indices):
-                    mask = task_indices == tid
-                    value[mask] = self.value_mean_stds[tid.item()](value[mask], denorm=True)
-                return value
+                return self.value_mean_stds(value, task_indices, denorm=True)
             else:
                 return value
 

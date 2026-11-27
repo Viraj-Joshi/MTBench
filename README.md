@@ -23,22 +23,53 @@ Multi-task Reinforcement Learning (MTRL) has emerged as a critical training para
 
 ## Installation ⚙️
 
-Download the Isaac Gym Preview 4 release from the [website](https://developer.nvidia.com/isaac-gym), then
-follow the installation instructions in the documentation. 
+### 1. Conda Environment Setup (Python 3.8 + PyTorch 2.4 / CUDA 12.1)
 
-Ensure that Isaac Gym works on your system by running one of the examples from the `python/examples`
-directory, like `joint_monkey.py`. Follow the troubleshooting steps described in the Isaac Gym Preview 4
-install instructions if you have any trouble running the samples.
-
-Once Isaac Gym is installed and samples work within your current python environment, install this repo:
+Create a Python 3.8 conda environment (required by Isaac Gym Preview 4) with PyTorch 2.4 (`cu121`) + Triton 3.0 for `torch.compile` support:
 
 ```bash
-pip install -e .
-pip install "wandb<0.16.0"
-pip install skrl
-pip install moviepy
+conda create -n mtbench python=3.8 -y
+conda activate mtbench
+
+# PyTorch 2.4.1 (CUDA 12.1) + Triton + Ninja (for gymtorch C++ extension)
+pip install torch==2.4.1 torchvision==0.19.1 --index-url https://download.pytorch.org/whl/cu121
+pip install triton==3.0.0 ninja
 ```
-Don't skip downgrading wandb, otherwise the wandb plots will be nonsensical in the x-axis and output warnings of resuming past runs.
+
+### 2. Install Isaac Gym Preview 4
+
+Download the Isaac Gym Preview 4 release from the [website](https://developer.nvidia.com/isaac-gym), extract it, and install its Python package into the `mtbench` environment:
+
+```bash
+cd /path/to/isaacgym/python
+pip install -e .
+```
+
+Ensure that Isaac Gym works on your system by running one of the examples from `python/examples`, such as `joint_monkey.py`. Follow the troubleshooting steps in the Isaac Gym Preview 4 docs if you encounter driver or Vulkan issues.
+
+### 3. Install MTBench
+
+Once Isaac Gym is installed and samples work within your conda environment, install this repo and its dependencies:
+
+```bash
+cd /path/to/MTBench
+pip install -e .
+pip install "wandb<0.16.0" skrl moviepy rl-games==1.6.5 hydra-core==1.3.2 omegaconf==2.3.0
+```
+
+> [!WARNING]
+> Don't skip pinning `"wandb<0.16.0"`, otherwise WandB plots will have a broken x-axis and print warnings about resuming past runs.
+
+### 4. Runtime Environment Variables
+
+Add the conda environment's `lib` directory (for `libpython3.8.so`) and `nvidia-cuda-nvrtc` library path to `LD_LIBRARY_PATH`, and enable PyTorch Inductor's on-disk cache so repeat `torch.compile` startups drop from ~2 min to ~30s:
+
+```bash
+export LD_LIBRARY_PATH="$CONDA_PREFIX/lib:$CONDA_PREFIX/lib/python3.8/site-packages/nvidia/cuda_nvrtc/lib:$LD_LIBRARY_PATH"
+export TORCHINDUCTOR_FX_GRAPH_CACHE=1
+```
+
+`FrankaBaseEnvV2` enables `torch.compile` over the fused 50-task observation + reward pass by default (`task.env.useTorchCompile=True`). Pass `task.env.useTorchCompile=False` if you want instant eager startup during debugging.
 
 ## Basic Structure
 ```
