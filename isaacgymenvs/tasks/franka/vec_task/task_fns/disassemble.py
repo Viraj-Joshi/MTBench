@@ -136,13 +136,6 @@ def compute_observations(env, env_ids):
         self.franka_rigid_body_start_idx[env_ids] + self.num_franka_rigid_bodies + 2
     wrench_handle_rigid_body_states = self.rigid_body_states[wrench_handle_rigid_body_idx].view(-1, 13)
 
-    round_nut_center_rigid_body_idx = \
-        self.franka_rigid_body_start_idx[env_ids] + self.num_franka_rigid_bodies + 3
-    round_nut_center_rigid_body_states = self.rigid_body_states[round_nut_center_rigid_body_idx].view(-1, 13)
-
-    self.specialized_kwargs['disassemble']['round_nut_center_pos'] = round_nut_center_rigid_body_states[:, 0:3]
-    self.specialized_kwargs['disassemble']['round_nut_quat'] = wrench_handle_rigid_body_states[:, 3:7]
-
     round_nut_pos = wrench_handle_rigid_body_states[:, 0:3]
     round_nut_quat = wrench_handle_rigid_body_states[:, 3:7]
 
@@ -158,7 +151,6 @@ def compute_observations(env, env_ids):
     ], dim=-1)
 
 
-@torch.jit.script
 def _reward_quat_disassemble(nut_quat: torch.Tensor) -> torch.Tensor:
     # Ideal laid-down wrench has quat [0, 0, 0, 1].
     # Use |q . q_ideal| to handle the SO(3) double-cover (q and -q are the same
@@ -167,7 +159,6 @@ def _reward_quat_disassemble(nut_quat: torch.Tensor) -> torch.Tensor:
     ideal_quat = torch.tensor([0, 0, 0, 1], device=nut_quat.device, dtype=nut_quat.dtype)
     return torch.abs((nut_quat * ideal_quat).sum(dim=-1))
 
-@torch.jit.script
 def _reward_pos_disassemble(wrench_center: torch.Tensor, z_low: torch.Tensor, target_pos: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     TABLE_Z = 1.0270
     PEG_TOP_Z = TABLE_Z + 0.075  # peg lowered 2.5cm: top at +0.075 instead of +0.10
@@ -206,16 +197,28 @@ def _reward_pos_disassemble(wrench_center: torch.Tensor, z_low: torch.Tensor, ta
 
     return in_place, success, z_dist, tol, height_bonus
 
-@torch.jit.script
 def compute_reward(
-        reset_buf: torch.Tensor, progress_buf: torch.Tensor, actions: torch.Tensor, franka_dof_pos: torch.Tensor,
-        franka_lfinger_pos: torch.Tensor, franka_rfinger_pos: torch.Tensor, max_episode_length: float,
-        init_tcp: torch.Tensor, target_pos: torch.Tensor, wrench_pos: torch.Tensor, obj_init_pos: torch.Tensor, specialized_kwargs: Dict[str,torch.Tensor]
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-
+    reset_buf: torch.Tensor,
+    progress_buf: torch.Tensor,
+    actions: torch.Tensor,
+    franka_dof_pos: torch.Tensor,
+    franka_lfinger_pos: torch.Tensor,
+    franka_rfinger_pos: torch.Tensor,
+    max_episode_length: float,
+    init_tcp: torch.Tensor,
+    target_pos: torch.Tensor,
+    object_states: torch.Tensor,
+    obj_init_pos: torch.Tensor,
+    last_rand_vecs: torch.Tensor,
+    rigid_body_states: torch.Tensor,
+    dof_state: torch.Tensor,
+    rb_start_idx: torch.Tensor,
+    dof_start_idx: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    wrench_pos = object_states[:, 0:3]
+    wrench_quat = object_states[:, 3:7]
     tcp = (franka_lfinger_pos + franka_rfinger_pos) / 2
-    wrench_center = specialized_kwargs["round_nut_center_pos"]
-    wrench_quat = specialized_kwargs["round_nut_quat"]
+    wrench_center = rigid_body_states[rb_start_idx + 19, 0:3]
 
     # `wrench_center` is the round nut (Y=0 in local space).
     # `wrench_pos` is the tip of the handle (Y=-0.13 in local space).

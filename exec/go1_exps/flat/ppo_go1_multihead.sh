@@ -7,7 +7,7 @@ do
 		reward_scale=1 \
 		experiment=0220_ppo_go1_scale_flat_multihead_seed_$i \
 		task_id=[20] \
-		train=go1-PPO-clip-Multihead \
+		train=go1-PPO-Multihead \
 		seed=$i \
 		wandb_activate=True \
 		wandb_entity=meta-world \

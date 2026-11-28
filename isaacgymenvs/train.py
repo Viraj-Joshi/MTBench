@@ -94,16 +94,14 @@ def launch_rlg_hydra(cfg: DictConfig):
     from rl_games.torch_runner import Runner
     from rl_games.algos_torch import model_builder
     from isaacgymenvs.learning import mt_a2c_agent, ml_a2c_agent, mt_models, mt_player
-    from isaacgymenvs.learning.networks import pq_builder, soft_modularized_pq_builder
-    from isaacgymenvs.learning import mt_sac_agent, mt_sac_agent_gradmani
+    from isaacgymenvs.learning.networks import pq_builder
+    from isaacgymenvs.learning import mt_sac_agent
     from isaacgymenvs.learning import pqn_agent
     from isaacgymenvs.learning import grpo_agent
     from isaacgymenvs.learning import td3_agent 
     from isaacgymenvs.learning import sapg_agent
 
-    from isaacgymenvs.learning.networks import soft_modularization_sac_builder
     from isaacgymenvs.learning.networks import soft_modularization_a2c_builder
-    from isaacgymenvs.learning.networks import moore_sac_builder
     from isaacgymenvs.learning.networks import moore_a2c_builder
     from isaacgymenvs.learning.networks import care_a2c_builder
     from isaacgymenvs.learning.networks import asymmetric_a2c_builder
@@ -207,6 +205,9 @@ def launch_rlg_hydra(cfg: DictConfig):
     rlg_config_dict = preprocess_train_config(cfg, rlg_config_dict)
 
     observers = [VisualRLGPUAlgoObserver()]
+    if cfg.get("diversity_checkpoint_every_frames", 0) and not cfg.test:
+        from isaacgymenvs.utils.diversity import DiversityCheckpointObserver
+        observers.append(DiversityCheckpointObserver(cfg))
 
     if cfg.wandb_activate:
         cfg.seed += global_rank
@@ -225,7 +226,6 @@ def launch_rlg_hydra(cfg: DictConfig):
         runner.algo_factory.register_builder('ml_a2c_REPTILE', lambda **kwargs : ml_a2c_agent.MLA2CReptileAgent(**kwargs))
         runner.algo_factory.register_builder('q_learning', lambda **kwargs : pqn_agent.PQNAgent(**kwargs))
         runner.algo_factory.register_builder('mt_q_learning', lambda **kwargs : pqn_agent.MTPQNAgent(**kwargs))
-        runner.algo_factory.register_builder('cagrad_sac', lambda **kwargs : mt_sac_agent_gradmani.CAGradSAC(**kwargs))
         runner.algo_factory.register_builder('pcgrad_a2c', lambda **kwargs : mt_a2c_agent.PCGradA2CAgent(**kwargs))
         runner.algo_factory.register_builder('cagrad_a2c', lambda **kwargs : mt_a2c_agent.CAGradA2CAgent(**kwargs))
         runner.algo_factory.register_builder('famo_a2c', lambda **kwargs : mt_a2c_agent.FAMOA2CAgent(**kwargs))
@@ -248,13 +248,10 @@ def launch_rlg_hydra(cfg: DictConfig):
         model_builder.register_network('simba_v2_a2c', lambda **kwargs : simba_v2_a2c_builder.SimbaV2A2CBuilder(**kwargs))
         model_builder.register_network('bro_a2c', lambda **kwargs : bro_a2c_builder.BROA2CBuilder(**kwargs))
         model_builder.register_network('grpo', lambda **kwargs : grpo_builder.GRPOBuilder())
-        model_builder.register_network('soft_modularization_sac', lambda **kwargs : soft_modularization_sac_builder.SoftModularizedSACBuilder())
         model_builder.register_network('soft_modularization_ppo', lambda **kwargs : soft_modularization_a2c_builder.SoftModularizedA2CBuilder())
-        model_builder.register_network('moore_sac', lambda **kwargs : moore_sac_builder.MOORESACBuilder())
         model_builder.register_network('moore_a2c', lambda **kwargs : moore_a2c_builder.MOOREA2CBuilder())
         model_builder.register_network('care_a2c', lambda **kwargs : care_a2c_builder.CAREA2CBuilder())
         model_builder.register_network('pqn', lambda **kwargs : pq_builder.PQNBuilder())
-        model_builder.register_network('soft_modularization_pq', lambda **kwargs : soft_modularized_pq_builder.SoftModularizedPQBuilder())
         model_builder.register_network('asymmetric_a2c', lambda **kwargs : asymmetric_a2c_builder.AsymmetricA2CBuilder(**kwargs))
         model_builder.register_network('asymmetric_depth_a2c', lambda **kwargs : asymmetric_depth_a2c_builder.AsymmetricDepthA2CBuilder(**kwargs))
 
@@ -273,6 +270,13 @@ def launch_rlg_hydra(cfg: DictConfig):
     runner = build_runner(MultiObserver(observers))
     runner.load(rlg_config_dict)
     runner.reset()
+
+    if cfg.get("state_collection"):
+        if not cfg.test or not cfg.checkpoint or not os.path.isfile(cfg.checkpoint):
+            raise ValueError("State collection requires test=True and an existing checkpoint")
+        from isaacgymenvs.utils.diversity import collect_ppo_states
+        collect_ppo_states(runner.create_player(), cfg)
+        return
 
     # dump config dict
     if not cfg.test:

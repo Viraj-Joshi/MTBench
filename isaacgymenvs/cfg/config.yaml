@@ -60,7 +60,7 @@ headless: False
 # set default task and default training config based on task
 defaults:
   - task: meta-world-v2
-  - train: ${task}PPO
+  - train: meta-world-mt-asymmetric-PPO
   - hydra/job_logging: disabled
 
 # set the directory where the output files get saved

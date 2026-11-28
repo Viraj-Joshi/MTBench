@@ -13,6 +13,26 @@ from isaacgymenvs.tasks.franka.vec_task import task_fns
 
 from skrl.utils.isaacgym_utils import ik
 
+
+@torch.jit.script
+def _damped_ls_ik_pos(
+    j_eef: torch.Tensor,
+    u_eef_delta: torch.Tensor,
+    action_scale: float,
+    cur_targets: torch.Tensor,
+    lower_limits: torch.Tensor,
+    upper_limits: torch.Tensor,
+    lmbda_eye: torch.Tensor,
+) -> torch.Tensor:
+    error = torch.zeros((j_eef.shape[0], 6, 1), dtype=j_eef.dtype, device=j_eef.device)
+    error[:, 0:3, 0] = u_eef_delta * action_scale
+    j_t = torch.transpose(j_eef, 1, 2)
+    jjt = torch.bmm(j_eef, j_t) + lmbda_eye
+    sol = torch.linalg.solve(jjt, error)
+    dof_deltas = torch.bmm(j_t, sol).squeeze(-1)
+    dof_deltas = torch.nan_to_num(dof_deltas, nan=0.0, posinf=0.0, neginf=0.0)
+    return torch.clamp(cur_targets + dof_deltas, lower_limits, upper_limits)
+
 TASK_IDX_TO_NAME = {
     0:  "assembly",
     1:  "basketball",
@@ -263,178 +283,168 @@ class FrankaBaseEnvV2(VecTask):
         plane_params.normal = gymapi.Vec3(0.0, 0.0, 1.0)
         self.gym.add_ground(self.sim, plane_params)
 
-    def compute_reward(self, actions):
-        total_count = 0
-        env_ids = torch.arange(self.num_envs, device=self.device)
-        franka_dof_pos = self.dof_state[self.franka_dof_idx, :].view(self.num_envs, -1, 2)[...,0] # get franka dof pos
-        for tid, env_count in zip(self.task_idx, self.task_env_count):
-            task_name = self.task_idx2name[tid]
-            reward_fn = getattr(task_fns, task_name).compute_reward
-            ids = env_ids[total_count:total_count+env_count]
-            self.rew_buf[ids], self.reset_buf[ids], self.success_buf[ids] = reward_fn(
-                self.reset_buf[ids],self.progress_buf[ids], self.actions[ids], franka_dof_pos[ids],
-                self.franka_lfinger_pos[ids], self.franka_rfinger_pos[ids], self.max_episode_length,
-                self.tcp_init[ids], self.target_pos[ids], self.obj_pos[ids], self.obj_init_pos[ids], self.specialized_kwargs[task_name])
-            if self.cfg["env"]["sparse_reward"]:
-                self.rew_buf[ids] = self.success_buf[ids].float()
-
-            total_count += env_count
-
-        if not self.termination_on_success:
-            self.reset_buf = (self.progress_buf >= self.max_episode_length - 1)
-
-        scaling_factor = torch.ones_like(self.rew_buf) * self.reward_scale
-        scaling_factor[self.success_buf] = 1.0
-        self.rew_buf *= scaling_factor
-
-    def compute_observations(self):
-
+    def _refresh_sim_tensors(self):
         self.gym.refresh_actor_root_state_tensor(self.sim)
         self.gym.refresh_dof_state_tensor(self.sim)
         self.gym.refresh_rigid_body_state_tensor(self.sim)
         self.gym.refresh_jacobian_tensors(self.sim)
-        
-        # ------------------- Universal observation for all tasks -------------------#
-        # universal observation: end effector pos and openness (3 + 1)
 
-        panda_leftfinger_tip_rigid_body_idx = self.franka_rigid_body_start_idx[:] + 10
-        panda_rightfinger_tip_rigid_body_idx = self.franka_rigid_body_start_idx[:] + 12
-        panda_eef_rigid_body_idx = self.franka_rigid_body_start_idx[:] + 13 # panda_grip_site
+    def _compute_universal_obs_gpu(self):
+        panda_leftfinger_tip_rigid_body_states = self.rigid_body_states[self._panda_lfinger_rb_idx].view(-1, 13)
+        panda_rightfinger_tip_rigid_body_states = self.rigid_body_states[self._panda_rfinger_rb_idx].view(-1, 13)
+        panda_eef_rigid_body_states = self.rigid_body_states[self._panda_eef_rb_idx].view(-1, 13)
 
-        panda_leftfinger_tip_rigid_body_states = self.rigid_body_states[panda_leftfinger_tip_rigid_body_idx].view(-1, 13)
-        panda_rightfinger_tip_rigid_body_states = self.rigid_body_states[panda_rightfinger_tip_rigid_body_idx].view(-1, 13)
-        panda_eef_rigid_body_states = self.rigid_body_states[panda_eef_rigid_body_idx].view(-1, 13)
-        
         eef_pos = panda_eef_rigid_body_states[:, 0:3]
-        eef_rot = panda_eef_rigid_body_states[:, 3:7]
-        
-        self.franka_lfinger_pos = panda_leftfinger_tip_rigid_body_states[:, 0:3]
-        self.franka_rfinger_pos = panda_rightfinger_tip_rigid_body_states[:, 0:3]
-        
+
+        self.franka_lfinger_pos.copy_(panda_leftfinger_tip_rigid_body_states[:, 0:3])
+        self.franka_rfinger_pos.copy_(panda_rightfinger_tip_rigid_body_states[:, 0:3])
+
         gripper_distance_apart = torch.norm(
-            self.franka_rfinger_pos - self.franka_lfinger_pos, dim=-1)
+            self.franka_rfinger_pos - self.franka_lfinger_pos, dim=-1
+        )
         normalized_openess = torch.clip(
-            gripper_distance_apart/.095, 0.0, 1.0).unsqueeze(-1)
-        
-        # get init tcp
-        if self.tcp_init is None:     
-            self.tcp_init = (self.franka_lfinger_pos + self.franka_rfinger_pos) / 2
-        
-        # ------------------- Task specific observation -------------------#
-        # task specific observation: object1 pos rot and object2 pos rot (3 + 4 + 3 + 4)
-        total_count = 0
-        env_ids = torch.arange(self.num_envs, device=self.device)
-        object_states = []
-        for tid, env_count in zip(self.task_idx, self.task_env_count):
-            task_name = self.task_idx2name[tid]
-            obs_fn = getattr(task_fns, task_name).compute_observations
-            object_state = obs_fn(self, env_ids[total_count:total_count+env_count])
-            total_count += env_count
-            
-            object_states.append(object_state)
-        object_states = torch.cat(object_states, dim=0)
-        
-        self.obj_pos = object_states[:, 0:3]
+            gripper_distance_apart / 0.095, 0.0, 1.0
+        ).unsqueeze(-1)
 
-        # ------------------- add task specific observation + goal -------------------#
+        # Shift previous [0:18] into [18:36] via non-overlapping scratch buffer
+        self._prev_obs_18_buf.copy_(self.obs_buf[:, 0:18])
+        self.obs_buf[:, 18:36].copy_(self._prev_obs_18_buf)
+        self.obs_buf[:, 0:3].copy_(eef_pos)
+        self.obs_buf[:, 3:4].copy_(normalized_openess)
+
+    def _maybe_init_tcp(self):
+        """Record the initial tool-center-point once (kept outside the compiled region to avoid a recompile)."""
+        if self.tcp_init is None:
+            lfinger = self.rigid_body_states[self._panda_lfinger_rb_idx, 0:3]
+            rfinger = self.rigid_body_states[self._panda_rfinger_rb_idx, 0:3]
+            self.tcp_init = (lfinger + rfinger) / 2
+
+    def _finalize_obs_buf(self):
         if self.ml_one_enabled:
-            self.obs_buf = torch.cat([
-                eef_pos,
-                normalized_openess, 
-                object_states,
-                self.obs_buf[:, 0:18],
-                torch.zeros_like(self.target_pos)
-            ], dim=-1)
+            self.obs_buf[:, 36:39].zero_()
         else:
-            self.obs_buf = torch.cat([
-                eef_pos,
-                normalized_openess, 
-                object_states,
-                self.obs_buf[:, 0:18],
-                self.target_pos
-            ], dim=-1)
+            self.obs_buf[:, 36:39].copy_(self.target_pos)
+        if self._task_embedding_enabled:
+            self.obs_buf[:, 39:].copy_(self.task_embedding)
 
-        if self.cfg["env"]["taskEmbedding"]:
-            self.obs_buf = torch.cat([
-                self.obs_buf,
-                self.task_embedding
-            ], dim=-1)
-    
+    def _finalize_reward_buf(self):
+        if not self.termination_on_success:
+            self.reset_buf.copy_((self.progress_buf >= self.max_episode_length - 1).to(self.reset_buf.dtype))
+
+        if self.reward_scale != 1.0:
+            self.rew_buf.mul_(
+                torch.where(self.success_buf, self._ones_rew_scale, self._default_rew_scale)
+            )
+
+    def _task_obs(self, g):
+        obj_state = g["obs_fn"](self, g["env_ids"])
+        self.obs_buf[g["start"]:g["end"], 4:18].copy_(obj_state)
+        return obj_state
+
+    def _task_reward(self, g, obj_state):
+        start, end = g["start"], g["end"]
+        rew, rst, suc = g["reward_fn"](
+            self.reset_buf[start:end],
+            self.progress_buf[start:end],
+            self.actions[start:end],
+            self._reward_franka_dof_pos[start:end],
+            self.franka_lfinger_pos[start:end],
+            self.franka_rfinger_pos[start:end],
+            self.max_episode_length,
+            self.tcp_init[start:end],
+            self.target_pos[start:end],
+            obj_state,
+            self.obj_init_pos[start:end],
+            self.last_rand_vecs[start:end],
+            self.rigid_body_states,
+            self.dof_state,
+            self._franka_rb_start_idx_long[start:end],
+            self._franka_dof_start_idx_long[start:end],
+        )
+        self.reset_buf[start:end].copy_(rst)
+        self.success_buf[start:end].copy_(suc)
+        self.rew_buf[start:end].copy_(suc.float() if self._sparse_reward else rew)
+
+    def _update_reward_dof_pos(self):
+        self._reward_franka_dof_pos.copy_(
+            self.dof_state[self.franka_dof_idx, 0].view(self.num_envs, self.num_franka_dofs)
+        )
+
+    def _obs_and_reward_body(self):
+        """Obs + reward for every task group. Pure GPU work, traced by `torch.compile` when enabled."""
+        self._compute_universal_obs_gpu()
+        self._update_reward_dof_pos()
+        for g in self._task_groups:
+            self._task_reward(g, self._task_obs(g))
+        self._finalize_obs_buf()
+        self._finalize_reward_buf()
+
+    def compute_observations_and_reward(self):
+        """Per-step hot path: refresh sim tensors, then run the (compiled) fused obs + reward body."""
+        self._refresh_sim_tensors()
+        self._maybe_init_tcp()
+        self._obs_and_reward_fn()
+
+    def compute_observations(self):
+        """Observation-only refresh (e.g. after an external `reset_idx`). Eager; not on the per-step path."""
+        self._refresh_sim_tensors()
+        self._maybe_init_tcp()
+        self._compute_universal_obs_gpu()
+        for g in self._task_groups:
+            self._task_obs(g)
+        self._finalize_obs_buf()
+
+    def compute_reward(self, actions):
+        """Reward-only pass over the current obs buffer. Eager; not on the per-step path."""
+        self._update_reward_dof_pos()
+        for g in self._task_groups:
+            self._task_reward(g, self.obs_buf[g["start"]:g["end"], 4:18])
+        self._finalize_reward_buf()
 
     def pre_physics_step(self, actions):
-        self.actions = actions.clone().to(self.device)
-        
-        # Assuming actions are [dx, dy, dz, normalized_torque]
-        u_eef_delta, u_gripper = self.actions[:, :-1], self.actions[:, -1].clone()
+        # Copy in-place into persistent `self.actions` (avoids a per-step allocation)
+        self.actions.copy_(actions)
 
-        panda_eef_rigid_body_idx = self.franka_rigid_body_start_idx[:] + 13 # panda_grip_site
-        panda_eef_rigid_body_states = self.rigid_body_states[panda_eef_rigid_body_idx].view(-1, 13)
-        eef_pos = panda_eef_rigid_body_states[:, 0:3]
-        eef_rot = panda_eef_rigid_body_states[:, 3:7]
+        u_eef_delta = self.actions[:, :-1]
+        u_gripper = self.actions[:, -1] * 100.0  # Map from [-1, 1] to [-100, 100]
 
-        goal_position = eef_pos + u_eef_delta * self.action_scale
-        j_eef = self.jacobian[:, 7, :, :7] # panda_hand_joint connects last link to panda hand
+        j_eef = self.jacobian[:, 7, :, :7]  # panda_hand_joint connects last link to panda hand
+        cur_targets = self.dof_targets_all[self._franka_arm_dof_idx_long, 0].view(self.num_envs, 7)
 
-        # Calculate joint deltas using IK
-        dof_deltas = ik(
-            jacobian_end_effector=j_eef,
-            current_position=eef_pos,
-            current_orientation=eef_rot,
-            goal_position=goal_position,
-            damping_factor=0.05
-        )
-
-        # Sanitize IK outputs to prevent PhysX OOM/illegal memory access from NaNs/Infs
-        if torch.isnan(dof_deltas).any() or torch.isinf(dof_deltas).any():
-            dof_deltas = torch.nan_to_num(dof_deltas, nan=0.0, posinf=0.0, neginf=0.0)
-
-        # Add velocity damping
-        # velocity_damping = 0.1  # Tune this parameter
-        # dof_delta_magnitude = torch.norm(dof_deltas, dim=1, keepdim=True)
-        # velocity_scaling = torch.exp(-velocity_damping * dof_delta_magnitude)
-        # dof_deltas = dof_deltas * velocity_scaling
-
-        # Calculate new joint targets
-        cur_targets = self.dof_targets_all[self.franka_dof_idx].view(self.num_envs,-1)[:, :-2]
-        targets = cur_targets + dof_deltas
-
-        # Apply joint limits
-        targets = tensor_clamp(
-            targets,
+        targets = _damped_ls_ik_pos(
+            j_eef,
+            u_eef_delta,
+            self.action_scale,
+            cur_targets,
             self.franka_dof_lower_limits[:-2],
-            self.franka_dof_upper_limits[:-2]
+            self.franka_dof_upper_limits[:-2],
+            self._ik_lmbda_eye,
         )
-        
-        franka_dof_pos_idx = self.franka_dof_idx.view(self.num_envs, self.num_franka_dofs)[:, :-2].to(dtype=torch.long)
-        self.dof_targets_all.flatten().index_copy_(0, franka_dof_pos_idx.flatten(), targets.flatten())
-        
-        # Clip the values to be within valid effort range
-        u_fingers = torch.zeros_like(self._gripper_control)
-        u_gripper *= 100 # Map from [-1, 1] to [-100, 100]
 
-        u_fingers[:, 0] = torch.clamp(u_gripper, -self._franka_effort_limits[-2].item(),
-                                      self._franka_effort_limits[-2].item())
-        u_fingers[:, 1] = torch.clamp(u_gripper, -self._franka_effort_limits[-1].item(),
-                                      self._franka_effort_limits[-1].item())
-        
-        
-        # Write gripper command to effort_control_all
-        self._gripper_control[:, :] = u_fingers
-        franka_effort_idx = self.franka_dof_idx.view(self.num_envs, self.num_franka_dofs)[:,-2:].to(dtype=torch.long)
-        self.effort_control_all.flatten().index_copy_(0,franka_effort_idx.flatten(), self._gripper_control.flatten())
-        
+        self.dof_targets_all.view(-1).index_copy_(0, self._franka_arm_dof_idx_long, targets.reshape(-1))
+
+        self._gripper_control[:, 0] = torch.clamp(
+            u_gripper, -self._gripper_effort_limit_0, self._gripper_effort_limit_0
+        )
+        self._gripper_control[:, 1] = torch.clamp(
+            u_gripper, -self._gripper_effort_limit_1, self._gripper_effort_limit_1
+        )
+        self.effort_control_all.view(-1).index_copy_(
+            0, self._franka_gripper_dof_idx_long, self._gripper_control.reshape(-1)
+        )
+
         # Deploy actions
         self.gym.set_dof_position_target_tensor_indexed(
             self.sim,
             gymtorch.unwrap_tensor(self.dof_targets_all),
             gymtorch.unwrap_tensor(self.franka_actor_idx),
-            len(self.franka_actor_idx)
+            len(self.franka_actor_idx),
         )
         self.gym.set_dof_actuation_force_tensor_indexed(
             self.sim,
             gymtorch.unwrap_tensor(self.effort_control_all),
             gymtorch.unwrap_tensor(self.franka_actor_idx),
-            len(self.franka_actor_idx)
+            len(self.franka_actor_idx),
         )
 
     def render_headless(self):
@@ -446,70 +456,78 @@ class FrankaBaseEnvV2(VecTask):
         self.progress_buf += 1
 
         env_ids = self.reset_buf.nonzero(as_tuple=False).squeeze(-1)
-        if len(env_ids) > 0:
+        if env_ids.numel() > 0:
             self.reset_idx(env_ids)
 
-        self.compute_observations()
-        self.compute_reward(self.actions)
+        self.compute_observations_and_reward()
 
         self._process_camera_logic()
 
-        # update self.extras (not neccessay they are always the same)
-        # self.extras["task_indices"] = transform_task_indices(self.task_indices)
-        # self.extras["episode_cumulative"]["success_at_end"] = self.success_buf.clone()
-        
         self.cumulatives["reward"] += self.rew_buf
         self.cumulatives["success"] += self.success_buf
         env_ids = self.reset_buf.nonzero(as_tuple=False).squeeze(-1)
-        
-        # reward, success, and episode length logging
-        if len(env_ids) > 0:
+
+        # reward, success, and episode length logging (vectorized: 2 syncs instead of ~102)
+        if env_ids.numel() > 0:
             self.extras['episode'] = {}
-            task_success_rates = []
+            cum_rew = self.cumulatives["reward"]
+            cum_suc = self.cumulatives["success"]
+            suc_bool = cum_suc > 0
 
-            # among the environments that just finished an episode, what proportion of them achieved success at least once during their episode?
-            average_environment_success_rate = (self.cumulatives["success"][env_ids].clone() > 0).clone().float().mean().item()
-            self.extras['episode']["average_environment_success_rate"] = average_environment_success_rate
-            self.extras['episode']['success'] = self.cumulatives["success"].clone() > 0
-            # among the environments that just finished an episode, what is normalized average number of successes per episode?
-            self.extras['episode']["success_count_per_episode"] = self.cumulatives["success"][env_ids].clone()
+            # Partition sorted `env_ids` across contiguous task groups with a single small D2H copy
+            cuts = torch.searchsorted(env_ids, self._group_bounds_gpu).tolist()
 
-            for i,tid in enumerate(self.task_idx):
-                # Get environments that finished for this task
-                env_ids_counted = torch.logical_and(self.task_indices == tid, self.reset_buf).nonzero(as_tuple=False).squeeze(-1)
+            self.extras['episode']['success'] = suc_bool.clone()
+            self.extras['episode']["success_count_per_episode"] = cum_suc[env_ids].clone()
 
-                if len(env_ids_counted) > 0:
-                    task_success = (self.cumulatives["success"][env_ids_counted].clone() > 0).clone().float().mean().item()
-                    task_success_rates.append(task_success)
-                
-                # among the environments for this task that just finished an episode, what is the cumulative reward for each of them?
-                self.extras['episode']["task_{}_reward".format(tid)] = self.cumulatives["reward"][env_ids_counted].clone()
-                # among the environments for this task that just finished an episode, what proportion of them achieved success at least once during their episode?
-                self.extras['episode']["task_{}_success".format(tid)] =  self.cumulatives["success"][env_ids_counted].clone() > 0
-                self.extras['episode']["task_{}_eplength".format(tid)] = self.progress_buf[env_ids_counted].clone()
-                # among the environments for this task that just finished an episode, what is the normalized average number of successes per episode?
-                self.extras['episode']["task_{}_success_count_per_episode".format(tid)] = self.cumulatives["success"][env_ids_counted].clone()
+            # Group slices by `tid` (handles both unique-task MT10/MT50 and duplicate-tid configs)
+            tid_to_ids = {}
+            for g_idx, g in enumerate(self._task_groups):
+                c0, c1 = cuts[g_idx], cuts[g_idx + 1]
+                tid = g["tid"]
+                sub = env_ids[c0:c1]
+                if tid not in tid_to_ids:
+                    tid_to_ids[tid] = sub
+                elif sub.numel() > 0:
+                    tid_to_ids[tid] = torch.cat((tid_to_ids[tid], sub), dim=0)
 
-            # Calculate average success rate across tasks (only for tasks that had finished episodes)
-            if task_success_rates:
-                average_task_success = sum(task_success_rates) / len(task_success_rates)
-                self.extras['episode']["average_task_success_rate"] = average_task_success
+            # Batch scalar means on GPU and transfer to CPU in a single `.tolist()` sync
+            mean_tensors = [suc_bool[env_ids].float().mean()]
+            active_tids = []
+            for tid, env_ids_counted in tid_to_ids.items():
+                if env_ids_counted.numel() > 0:
+                    mean_tensors.append(suc_bool[env_ids_counted].float().mean())
+                    active_tids.append(tid)
+                self.extras['episode'][f"task_{tid}_reward"] = cum_rew[env_ids_counted].clone()
+                self.extras['episode'][f"task_{tid}_success"] = suc_bool[env_ids_counted].clone()
+                self.extras['episode'][f"task_{tid}_eplength"] = self.progress_buf[env_ids_counted].clone()
+                self.extras['episode'][f"task_{tid}_success_count_per_episode"] = cum_suc[env_ids_counted].clone()
 
-            self.cumulatives["reward"][env_ids] = 0
-            self.cumulatives["success"][env_ids] = 0
+            scalar_vals = torch.stack(mean_tensors).tolist()
+            self.extras['episode']["average_environment_success_rate"] = scalar_vals[0]
+            if active_tids:
+                task_success_rates = scalar_vals[1:]
+                self.extras['episode']["average_task_success_rate"] = sum(task_success_rates) / len(task_success_rates)
+
+            cum_rew[env_ids] = 0
+            cum_suc[env_ids] = 0
+        else:
+            self.extras.pop('episode', None)
 
     def _process_camera_logic(self):
         """
         Consolidated logic for scheduling, capturing, and saving camera frames to extras.
         Replaces render_headless and get_debug_viz.
         """
-        if not os.path.exists('/var/local/viraj/MTBench/debug/'):
-            os.makedirs('/var/local/viraj/MTBench/debug/', exist_ok=True)
         # Default to None every step
         self.extras["debug_visual"] = None
 
         if not self.debug_viz:
             return
+
+        if not self._debug_dir_ready:
+            os.makedirs('/var/local/viraj/MTBench/debug/', exist_ok=True)
+            self._debug_dir_ready = True
 
         # --- SCHEDULING LOGIC ---
         # If we haven't reached our limit, REQUEST recording for the next episode
@@ -601,6 +619,64 @@ class FrankaBaseEnvV2(VecTask):
 
         self.camera_rendering = False  # by default, don't render camera except for viewer camera, which is controlled by headless flag
         self.camera_request_visual = False
+        self._debug_dir_ready = False
+
+        # Precompute static index tensors, scalar limits, and scratch buffers to avoid per-step allocations/syncs
+        franka_dof_idx_2d = self.franka_dof_idx.view(self.num_envs, self.num_franka_dofs).to(dtype=torch.long)
+        self._franka_arm_dof_idx_long = franka_dof_idx_2d[:, :-2].reshape(-1).contiguous()
+        self._franka_gripper_dof_idx_long = franka_dof_idx_2d[:, -2:].reshape(-1).contiguous()
+        self._franka_rb_start_idx_long = self.franka_rigid_body_start_idx.to(dtype=torch.long).contiguous()
+        self._franka_dof_start_idx_long = self.franka_dof_start_idx.to(dtype=torch.long).contiguous()
+        self._panda_lfinger_rb_idx = self._franka_rb_start_idx_long + 10
+        self._panda_rfinger_rb_idx = self._franka_rb_start_idx_long + 12
+        self._panda_eef_rb_idx = self._franka_rb_start_idx_long + 13
+        self._gripper_effort_limit_0 = float(self._franka_effort_limits[-2].item())
+        self._gripper_effort_limit_1 = float(self._franka_effort_limits[-1].item())
+        self._ik_lmbda_eye = torch.eye(6, device=self.device, dtype=torch.float) * (0.05 ** 2)
+        self._prev_obs_18_buf = torch.zeros((self.num_envs, 18), device=self.device, dtype=torch.float)
+        self._reward_franka_dof_pos = torch.zeros(
+            (self.num_envs, self.num_franka_dofs), device=self.device, dtype=torch.float
+        )
+        self._ones_rew_scale = torch.ones(self.num_envs, device=self.device, dtype=torch.float)
+        self._default_rew_scale = torch.full(
+            (self.num_envs,), float(self.reward_scale), device=self.device, dtype=torch.float
+        )
+        self.actions = torch.zeros((self.num_envs, self.num_actions), device=self.device, dtype=torch.float)
+        self.franka_lfinger_pos = torch.zeros((self.num_envs, 3), device=self.device, dtype=torch.float)
+        self.franka_rfinger_pos = torch.zeros((self.num_envs, 3), device=self.device, dtype=torch.float)
+        self.obj_pos = self.obs_buf[:, 4:7]
+
+        # Precompute contiguous task-group slices
+        self._task_groups = []
+        bounds = [0]
+        offset = 0
+        for tid, env_count in zip(self.task_idx, self.task_env_count):
+            task_name = self.task_idx2name[tid]
+            mod = getattr(task_fns, task_name)
+            start = offset
+            end = offset + env_count
+            self._task_groups.append({
+                "tid": tid,
+                "task_name": task_name,
+                "start": start,
+                "end": end,
+                "env_ids": torch.arange(start, end, device=self.device, dtype=torch.long),
+                "obs_fn": mod.compute_observations,
+                "reward_fn": mod.compute_reward,
+                "reset_fn": mod.reset_env,
+            })
+            offset = end
+            bounds.append(offset)
+        self._group_bounds_gpu = torch.tensor(bounds, device=self.device, dtype=torch.long)
+        self._sparse_reward = bool(self.cfg["env"]["sparse_reward"])
+        self._task_embedding_enabled = bool(self.cfg["env"]["taskEmbedding"])
+
+        # Fuse all 50 per-task obs + reward bodies into a few Triton kernels (compiled lazily on first step)
+        self.use_torch_compile = bool(self.cfg["env"].get("useTorchCompile", True)) and str(self.device).startswith("cuda")
+        if self.use_torch_compile:
+            self._obs_and_reward_fn = torch.compile(self._obs_and_reward_body)
+        else:
+            self._obs_and_reward_fn = self._obs_and_reward_body
         
     def _create_envs(self, num_envs, spacing, num_per_row):
         #------------------- prepare Franka and table assets shared by all envs -------------------#
@@ -763,54 +839,11 @@ class FrankaBaseEnvV2(VecTask):
         self.tcp_init = None
         self.target_pos = torch.zeros((self.num_envs, 3), device=self.device)
         self.obj_init_pos = torch.zeros((self.num_envs, 3), device=self.device)
-        self.specialized_kwargs = defaultdict(dict)
         self.env_id_to_task_id = [-1 for _ in range(self.num_envs)]
 
-        self.last_rand_vecs = torch.zeros((self.num_envs,6),device=self.device)
-        self.last_rand_vecs_test = torch.zeros((self.num_envs,6),device=self.device)
+        self.last_rand_vecs = torch.zeros((self.num_envs, 6), device=self.device)
+        self.last_rand_vecs_test = torch.zeros((self.num_envs, 6), device=self.device)
 
-        for tid in self.task_idx:
-            task_name = self.task_idx2name[tid]
-            if task_name == 'basketball':
-                self.specialized_kwargs[task_name]['scale'] = to_torch([1.0, 1.0, 1.0], device=self.device)
-            elif task_name == 'coffee_pull':
-                self.specialized_kwargs[task_name]['scale'] = to_torch([2.0, 2.0, 1.0],device=self.device)
-            elif task_name == 'coffee_push':
-                self.specialized_kwargs[task_name]['scale'] = to_torch([2.0, 2.0, 1.0],device=self.device)
-            elif task_name == 'dial_turn':
-                self.specialized_kwargs[task_name]['dial_dof_lower_limit'] = self.dial_dof_lower_limits[:1]
-            elif task_name == 'door_lock':
-                self.specialized_kwargs[task_name]['scale'] = to_torch([1,.25,.5], device=self.device)
-            elif task_name == 'door_unlock':
-                self.specialized_kwargs[task_name]['scale'] = to_torch([1.0, 1.0, 1.0], device=self.device)
-            elif task_name == 'drawer_open':
-                self.specialized_kwargs[task_name]['scale'] = to_torch([1.0, 1.0, 1.0],device=self.device)
-            elif task_name == 'handle_pull_side':
-                self.specialized_kwargs[task_name]['scale'] = to_torch([1.0, 1.0, 1.0],device=self.device)
-            elif task_name == 'lever_pull':
-                self.specialized_kwargs[task_name]['scale'] =  to_torch([1.0,4.0,4.0],device=self.device)
-                self.specialized_kwargs[task_name]['offset'] = to_torch([0, 0, 0.07],device=self.device)
-                self.specialized_kwargs[task_name]['lever_pos_init'] = torch.zeros((self.num_envs, 3), device=self.device)
-            elif task_name == 'peg_insert_side':
-                self.specialized_kwargs[task_name]['peg_head_pos_init'] = torch.zeros((self.num_envs, 3), device=self.device)
-                self.specialized_kwargs[task_name]['scale'] = to_torch([2.0, 1.0, 2.0], device=self.device)
-            elif task_name == 'push_wall':
-                self.specialized_kwargs[task_name]['in_place_scaling'] = to_torch([1.0, 1.0, 1.0], device=self.device)
-                self.specialized_kwargs[task_name]['midpoint'] = to_torch([0.02, 0.25, 1.0470], device=self.device)
-            elif task_name == 'soccer':
-                self.specialized_kwargs[task_name]['scale'] = to_torch([1.0, 3.0, 1.0],device=self.device)
-            elif task_name == 'stick_push':
-                self.specialized_kwargs[task_name]['yz_scaling'] = to_torch([1.0, 1.0, 2.0], device=self.device)
-                self.specialized_kwargs[task_name]['stick_init_pos'] = torch.zeros((self.num_envs, 3), device=self.device)
-            elif task_name == 'stick_pull':
-                self.specialized_kwargs[task_name]['yz_scaling'] = to_torch([1.0, 1.0, 2.0], device=self.device)
-                self.specialized_kwargs[task_name]['thermos_insertion_pos_init'] = torch.zeros((self.num_envs, 3), device=self.device)
-                self.specialized_kwargs[task_name]['stick_init_pos'] = torch.zeros((self.num_envs, 3), device=self.device)
-            elif task_name == 'sweep':
-                # self.specialized_kwargs[task_name]['init_left_pad'] = torch.zeros((self.num_envs, 3), device=self.device)
-                # self.specialized_kwargs[task_name]['init_right_pad'] = torch.zeros((self.num_envs, 3), device=self.device)
-                self.specialized_kwargs[task_name]['scale'] = to_torch([1.0, 1.0, 1.0],device=self.device)
-            
         total_count = 0
         for tid, env_count in zip(self.task_idx, self.task_env_count):
             self.env_id_to_task_id[total_count:total_count+env_count] = [tid for _ in range(env_count)]
@@ -823,53 +856,59 @@ class FrankaBaseEnvV2(VecTask):
             total_count += env_count
 
     def reset_idx(self, env_ids):
-        # map tid -> env_ids
-        tids = {}
-        # aggregate env_ids by task id
-        for env_id in env_ids:
-            tid = self.env_id_to_task_id[env_id]
-            if tid not in tids:
-                tids[tid] = []
-            tids[tid].append(env_id)
+        if env_ids.numel() == 0:
+            return
+
+        # Ensure ascending order so `searchsorted` partitions `env_ids` into contiguous task slices in 1 D2H copy
+        env_ids_sorted, _ = torch.sort(env_ids.to(dtype=torch.long))
+        cuts = torch.searchsorted(env_ids_sorted, self._group_bounds_gpu).tolist()
+
+        active_resets = []
+        for g_idx, g in enumerate(self._task_groups):
+            c0, c1 = cuts[g_idx], cuts[g_idx + 1]
+            if c1 > c0:
+                active_resets.append((g, env_ids_sorted[c0:c1]))
 
         dof_multi_env_ids_int32 = []
         actor_multi_env_ids_int32 = []
-        # reset each task's envs
-        for tid in tids:
-            task_name = self.task_idx2name[tid]
-            ids = torch.stack(tids[tid])
-            reset_fn = getattr(task_fns, task_name).reset_env
-            # return the actor indices whose dof needs to be reset and actor indices whose pose needs to be reset
-            reset_dof_actor_indices, reset_root_actor_indices = reset_fn(self, tid, ids, self.random_reset_space_task[tid])
 
+        for g, ids in active_resets:
+            reset_dof_actor_indices, reset_root_actor_indices = g["reset_fn"](
+                self, g["tid"], ids, self.random_reset_space_task[g["tid"]]
+            )
             dof_multi_env_ids_int32.append(reset_dof_actor_indices)
             actor_multi_env_ids_int32.append(reset_root_actor_indices)
 
         dof_multi_env_ids_int32 = torch.hstack(dof_multi_env_ids_int32).flatten().to(dtype=torch.int32)
         actor_multi_env_ids_int32 = torch.hstack(actor_multi_env_ids_int32).flatten().to(dtype=torch.int32)
-        franka_env_ids_int32 = self.franka_actor_idx[env_ids].to(dtype=torch.int32)
-                
-        self.gym.set_dof_position_target_tensor_indexed(self.sim,
-                                                        gymtorch.unwrap_tensor(self.dof_targets_all),
-                                                        gymtorch.unwrap_tensor(franka_env_ids_int32), 
-                                                        len(franka_env_ids_int32))
-        
-        self.gym.set_dof_actuation_force_tensor_indexed(self.sim,
-                                                        gymtorch.unwrap_tensor(self.effort_control_all),
-                                                        gymtorch.unwrap_tensor(franka_env_ids_int32),
-                                                        len(franka_env_ids_int32))
-        
-        self.gym.set_actor_root_state_tensor_indexed(self.sim, 
-                                                        gymtorch.unwrap_tensor(self.root_state_tensor),
-                                                        gymtorch.unwrap_tensor(actor_multi_env_ids_int32), 
-                                                        len(actor_multi_env_ids_int32))
-        
-        self.gym.set_dof_state_tensor_indexed(self.sim,
-                                              gymtorch.unwrap_tensor(self.dof_state),
-                                              gymtorch.unwrap_tensor(dof_multi_env_ids_int32), 
-                                              len(dof_multi_env_ids_int32))
-        
-        self.success_buf[env_ids] = 0
+        franka_env_ids_int32 = self.franka_actor_idx[env_ids_sorted].to(dtype=torch.int32)
+
+        self.gym.set_dof_position_target_tensor_indexed(
+            self.sim,
+            gymtorch.unwrap_tensor(self.dof_targets_all),
+            gymtorch.unwrap_tensor(franka_env_ids_int32),
+            len(franka_env_ids_int32),
+        )
+        self.gym.set_dof_actuation_force_tensor_indexed(
+            self.sim,
+            gymtorch.unwrap_tensor(self.effort_control_all),
+            gymtorch.unwrap_tensor(franka_env_ids_int32),
+            len(franka_env_ids_int32),
+        )
+        self.gym.set_actor_root_state_tensor_indexed(
+            self.sim,
+            gymtorch.unwrap_tensor(self.root_state_tensor),
+            gymtorch.unwrap_tensor(actor_multi_env_ids_int32),
+            len(actor_multi_env_ids_int32),
+        )
+        self.gym.set_dof_state_tensor_indexed(
+            self.sim,
+            gymtorch.unwrap_tensor(self.dof_state),
+            gymtorch.unwrap_tensor(dof_multi_env_ids_int32),
+            len(dof_multi_env_ids_int32),
+        )
+
+        self.success_buf[env_ids_sorted] = 0
         self.extras.pop('episode', None)
 
     def set_meta_parameters(self,train, num_total_tasks):

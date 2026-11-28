@@ -1,0 +1,40 @@
+defaults:
+  - meta-world-mt-base-PPO
+  - _self_
+
+params:
+  algo:
+    name: sapg_a2c
+
+  network:
+    name: asymmetric_a2c
+    separate: False
+    multi_head: False
+    actor:
+      units: [512, 512, 512]
+      activation: elu
+      d2rl: False
+      initializer:
+        name: default
+      regularizer:
+        name: None
+    critic:
+      units: [256, 256, 256]
+      activation: elu
+      d2rl: False
+      initializer:
+        name: default
+      regularizer:
+        name: None
+
+  config:
+    mixed_precision: True
+    normalize_reward: False
+    lr_schedule: adaptive
+    kl_threshold: 0.016
+    minibatch_size: 98304
+    block_size: 4096
+    off_policy_ratio: 1.0
+    policy_embedding_dim: 32
+    expl_reward_type: per-policy
+    expl_reward_coef_scale: 0.012

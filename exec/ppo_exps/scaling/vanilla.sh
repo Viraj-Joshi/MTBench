@@ -27,7 +27,7 @@ do
 			reward_scale=100 \
 			termination_on_success=False \
 			experiment=07_28_ppo_vanilla_TE_mt10_rand_scaling_width_${width}_seed_${i} \
-			train=meta-world-mt10-vanilla-asymmetric-PPO \
+			train=meta-world-mt-asymmetric-PPO \
 			seed=$i \
 			wandb_activate=True \
 			wandb_project=IsaacGym \

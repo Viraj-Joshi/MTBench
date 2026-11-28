@@ -1,0 +1,25 @@
+defaults:
+  - meta-world-mt-base-PPO
+  - _self_
+
+params:
+  network:
+    name: paco_a2c
+    separate: False
+    paco:
+      K: 20
+      D: 400
+      num_layers: 3
+      activation: relu
+      bias: True
+      multi_head: False
+    task_encoder:
+      bias: False
+      batch_norm: False
+      layer_norm: False
+      compositional_initializer: orthogonal
+      last_activation: softmax
+
+  config:
+    name: ${resolve_default:mt_paco_SHPPO,${....experiment}}
+    compositional_vector_lr: 3e-4

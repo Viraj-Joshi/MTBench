@@ -1,0 +1,20 @@
+defaults:
+  - meta-world-mt-base-PPO
+  - _self_
+
+params:
+  network:
+    name: bro_a2c
+    actor:
+      hidden_dim: 256
+      num_blocks: 1
+    critic:
+      hidden_dim: 256
+      num_blocks: 2
+
+  config:
+    mixed_precision: True
+    normalize_reward: True
+    save_frequency: 5000
+    learn_task_embedding: False
+    task_embedding_dim: 32

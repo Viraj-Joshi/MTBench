@@ -167,18 +167,34 @@ def compute_observations(env, env_ids):
     ], dim=-1)
 
 
-@torch.jit.script
 def compute_reward(
-    reset_buf: torch.Tensor, progress_buf: torch.Tensor, actions: torch.Tensor, franka_dof_pos: torch.Tensor,
-    franka_lfinger_pos: torch.Tensor, franka_rfinger_pos: torch.Tensor, max_episode_length: float, 
-    tcp_init: torch.Tensor, target_pos: torch.Tensor, obj_pos: torch.Tensor, obj_init_pos: torch.Tensor, specialized_kwargs: Dict[str,torch.Tensor]
+    reset_buf: torch.Tensor,
+    progress_buf: torch.Tensor,
+    actions: torch.Tensor,
+    franka_dof_pos: torch.Tensor,
+    franka_lfinger_pos: torch.Tensor,
+    franka_rfinger_pos: torch.Tensor,
+    max_episode_length: float,
+    tcp_init: torch.Tensor,
+    target_pos: torch.Tensor,
+    object_states: torch.Tensor,
+    obj_init_pos: torch.Tensor,
+    last_rand_vecs: torch.Tensor,
+    rigid_body_states: torch.Tensor,
+    dof_state: torch.Tensor,
+    rb_start_idx: torch.Tensor,
+    dof_start_idx: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    scale = specialized_kwargs["scale"]
-
+    obj_pos = object_states[:, 0:3]
     tcp = (franka_lfinger_pos + franka_rfinger_pos) / 2
-    
-    target_to_obj = torch.norm((obj_pos - target_pos) * scale, dim=-1)
-    target_to_obj_init = torch.norm((obj_init_pos - target_pos) * scale, dim=-1)
+
+    diff_curr = obj_pos - target_pos
+    diff_curr[:, 0:2] *= 2.0
+    target_to_obj = torch.norm(diff_curr, dim=-1)
+
+    diff_init = obj_init_pos - target_pos
+    diff_init[:, 0:2] *= 2.0
+    target_to_obj_init = torch.norm(diff_init, dim=-1)
 
     in_place = tolerance(
         target_to_obj,

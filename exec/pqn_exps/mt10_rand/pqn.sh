@@ -1,14 +1,28 @@
 #!/bin/bash
 
-e=8192
-task_counts=[820,820,820,820,820,820,818,818,818,818]
-for i in 42 43 44 45 46 47 48 49 50 51
+num_envs=24576
+horizon=16
+seeds=(42)
+
+task_id=$(python -c 'print(str([4, 16, 17, 18, 28, 31, 38, 40, 48, 49]).replace(" ", ""))')
+num_tasks=10
+task_counts=$(python -c "
+num_envs = ${num_envs}
+num_tasks = ${num_tasks}
+base_count = num_envs // num_tasks
+remainder = num_envs % num_tasks
+subgroup_counts = [base_count + 1] * remainder + [base_count] * (num_tasks - remainder)
+task_counts = subgroup_counts
+print(str(task_counts).replace(' ', ''))")
+
+for i in "${seeds[@]}"
 do
     python isaacgymenvs/train.py \
-	task_id=[4,16,17,18,28,31,38,40,48,49] \
-	task_counts= $task_counts \
-	num_envs=$e \
-	experiment=vanilla_pqn_mt10_rand_envs_${e}_seed_$i \
+	task_id=${task_id} \
+	task_counts=${task_counts} \
+	num_envs=${num_envs} \
+	train.params.config.horizon=${horizon} \
+	experiment=vanilla_pqn_mt10_rand_envs_${num_envs}_seed_$i \
 	task=meta-world-discrete-v2 \
 	train=meta-world-mt-PQ \
 	seed=$i \

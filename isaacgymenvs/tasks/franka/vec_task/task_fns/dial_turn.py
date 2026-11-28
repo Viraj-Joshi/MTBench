@@ -1,3 +1,4 @@
+import math
 import os
 from typing import Dict, Tuple
 
@@ -161,20 +162,32 @@ def compute_observations(env, env_ids):
     ], dim=-1)
 
 
-# @torch.jit.script
 def compute_reward(
-    reset_buf: torch.Tensor, progress_buf: torch.Tensor, actions: torch.Tensor, franka_dof_pos: torch.Tensor,
-    franka_lfinger_pos: torch.Tensor, franka_rfinger_pos: torch.Tensor, max_episode_length: float, 
-    tcp_init: torch.Tensor, target_pos: torch.Tensor, obj_pos: torch.Tensor, obj_init_pos: torch.Tensor, specialized_kwargs: Dict[str,torch.Tensor]
+    reset_buf: torch.Tensor,
+    progress_buf: torch.Tensor,
+    actions: torch.Tensor,
+    franka_dof_pos: torch.Tensor,
+    franka_lfinger_pos: torch.Tensor,
+    franka_rfinger_pos: torch.Tensor,
+    max_episode_length: float,
+    tcp_init: torch.Tensor,
+    target_pos: torch.Tensor,
+    object_states: torch.Tensor,
+    obj_init_pos: torch.Tensor,
+    last_rand_vecs: torch.Tensor,
+    rigid_body_states: torch.Tensor,
+    dof_state: torch.Tensor,
+    rb_start_idx: torch.Tensor,
+    dof_start_idx: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     TARGET_RADIUS = 0.06 # changed from .07
-    dial_dof_lower = specialized_kwargs["dial_dof_lower_limit"]  # scalar-ish (1,)
-    # reconstruct dial_push_position_init from obj_init_pos + constant dial offset at reset angle
+    obj_pos = object_states[:, 0:3]
+    # reconstruct dial_push_position_init from obj_init_pos + constant dial offset at reset angle (-3.14 rad)
     dial_radius = 0.05
-    dial_push_position_init = obj_init_pos + torch.stack([
-        -torch.cos(dial_dof_lower) * dial_radius,
-         torch.sin(dial_dof_lower) * dial_radius,
-         torch.zeros_like(dial_dof_lower)], dim=-1)
+    dial_dof_lower = -3.14
+    dial_push_position_init = obj_init_pos.clone()
+    dial_push_position_init[:, 0] += -math.cos(dial_dof_lower) * dial_radius
+    dial_push_position_init[:, 1] += math.sin(dial_dof_lower) * dial_radius
 
     dial_push_position = obj_pos.clone()
     dial_push_position[:,2] += .09
@@ -212,7 +225,7 @@ def compute_reward(
 
     # reset if dial turns enough
     success = target_to_obj <= TARGET_RADIUS
-    rewards = torch.where(success, 10, rewards)
+    rewards = torch.where(success, 10.0, rewards)
 
     reset_buf = torch.logical_or(success, progress_buf >= max_episode_length - 1).to(reset_buf.dtype)
     return rewards, reset_buf, success

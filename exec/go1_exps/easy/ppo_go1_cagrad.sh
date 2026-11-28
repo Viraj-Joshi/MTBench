@@ -7,7 +7,7 @@ do
 		reward_scale=1 \
 		experiment=0220_ppo_go1_easy_cagrad_seed_$i \
 		task_id=[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20] \
-		train=go1-PPO-clip-CAGrad \
+		train=go1-PPO-CAGrad \
 		seed=$i \
 		wandb_activate=True \
 		wandb_entity=meta-world \

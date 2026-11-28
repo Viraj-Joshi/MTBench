@@ -1,0 +1,25 @@
+defaults:
+  - meta-world-mt-base-PPO
+  - _self_
+
+params:
+  algo:
+    name: pcgrad_a2c
+
+  network:
+    name: actor_critic
+    mlp:
+      units: [256, 128, 64]
+      activation: elu
+      d2rl: False
+      initializer:
+        name: default
+      regularizer:
+        name: None
+
+  config:
+    name: ${resolve_default:pc_grad,${....experiment}}
+    pcgrad:
+      manipulate_actor_gradient: False
+      manipulate_critic_gradient: True
+      extra_loss_task: False

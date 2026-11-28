@@ -1,0 +1,20 @@
+defaults:
+  - meta-world-mt-vanilla-GRPO
+  - _self_
+
+params:
+  algo:
+    name: famo_grpo
+
+  network:
+    mlp:
+      units: [256, 128, 64]
+
+  config:
+    name: ${resolve_default:famo_grpo,${....experiment}}
+    lr_schedule: adaptive
+    famo:
+      gamma: 1e-3
+      w_lr: 1e-3
+      epsilon: 1e-2
+      norm_w_grad: True

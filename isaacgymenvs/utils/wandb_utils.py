@@ -17,7 +17,24 @@ class WandbAlgoObserver(AlgoObserver):
         sync_tensorboard does not work.
         """
 
+        import os
+        os.environ.setdefault("WANDB_DISABLE_SERVICE", "true")
         import wandb
+        # Compatibility shim for wandb<0.16 against newer W&B GraphQL servers where
+        # `ProbeServerSettings` returns `{"ServerSettingsType": None}`
+        try:
+            from wandb.sdk.internal import internal_api as _wandb_internal_api
+            _orig_ssi = _wandb_internal_api.Api.server_settings_introspection
+            if not getattr(_orig_ssi, "_mtbench_patched", False):
+                def _safe_ssi(api_self):
+                    try:
+                        return _orig_ssi(api_self)
+                    except Exception:
+                        api_self._server_settings_type = []
+                _safe_ssi._mtbench_patched = True
+                _wandb_internal_api.Api.server_settings_introspection = _safe_ssi
+        except Exception:
+            pass
 
         wandb_unique_id = f"uid_{experiment_name}"
         print(f"Wandb using unique id {wandb_unique_id}")
@@ -29,14 +46,14 @@ class WandbAlgoObserver(AlgoObserver):
         def init_wandb():
             wandb.init(
                 project=cfg.wandb_project,
-                entity=cfg.wandb_entity,
-                group=cfg.wandb_group,
+                entity=cfg.wandb_entity or None,
+                group=cfg.wandb_group or None,
                 tags=cfg.wandb_tags,
                 sync_tensorboard=True,
                 id=wandb_unique_id,
                 name=experiment_name,
                 resume=True,
-                settings=wandb.Settings(start_method='fork'),
+                settings=wandb.Settings(start_method='thread'),
             )
        
             if cfg.wandb_logcode_dir:

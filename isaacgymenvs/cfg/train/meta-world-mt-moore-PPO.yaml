@@ -1,0 +1,32 @@
+defaults:
+  - meta-world-mt-base-PPO
+  - _self_
+
+params:
+  network:
+    name: moore_a2c
+    moore:
+      num_experts: 6
+      D: 400
+      num_layers: 3
+      activation: relu
+      agg_activation: ['Linear', 'Tanh']
+      multi_head: False
+      initializer:
+        name: xavier_uniform
+    task_encoder:
+      units: [256]
+      activation: relu
+      bias: False
+      d2rl: False
+      initializer:
+        name: xavier_uniform
+    head:
+      units: [256, 256]
+      activation: relu
+      d2rl: False
+      initializer:
+        name: xavier_uniform
+
+  config:
+    name: ${resolve_default:mt_moore_MHPPO,${....experiment}}

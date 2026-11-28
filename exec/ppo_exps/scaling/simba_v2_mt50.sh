@@ -28,7 +28,8 @@ do
 			reward_scale=100 \
 			termination_on_success=False \
 			experiment=07_12_ppo_simbav2_mt50_rand_scaling_width_${width}_seed_${i} \
-			train=meta-world-mt50-simba-v2-PPO \
+			train=meta-world-mt-simba-v2-PPO \
+			train.params.config.e_clip=0.1 \
 			seed=$i \
 			wandb_activate=True \
 			wandb_project=IsaacGym \

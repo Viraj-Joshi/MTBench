@@ -32,24 +32,44 @@ def swap_and_flatten01(arr):
     return arr.transpose(0, 1).reshape(s[0] * s[1], *s[2:])
 
 
-def actor_loss_mt(old_action_neglog_probs_batch, action_neglog_probs, advantage, is_ppo, curr_e_clip, task_indices):
-    # normalize advantage by tasks
-    for task_id in torch.unique(task_indices):
-        mask = task_indices == task_id
-        advantage[mask] = (advantage[mask] - advantage[mask].mean()) / (advantage[mask].std() + 1e-8)
+def actor_loss_mt(
+    old_action_neglog_probs_batch,
+    action_neglog_probs,
+    advantage,
+    is_ppo,
+    curr_e_clip,
+    task_indices,
+    num_tasks: int = 0,
+):
+    # Vectorized per-task advantage normalization (zero GPU-CPU syncs, torch.compile-friendly)
+    tids = task_indices.to(torch.long).view(-1)
+    T = num_tasks if num_tasks > 0 else int(tids.max().item()) + 1
+    adv_f = advantage.float()
+    counts = torch.zeros(T, dtype=adv_f.dtype, device=adv_f.device)
+    counts.scatter_add_(0, tids, torch.ones_like(adv_f))
+    sums = torch.zeros(T, dtype=adv_f.dtype, device=adv_f.device)
+    sums.scatter_add_(0, tids, adv_f)
+    means = sums / counts.clamp(min=1.0)
+    centered = adv_f - means[tids]
+    m2 = torch.zeros(T, dtype=adv_f.dtype, device=adv_f.device)
+    m2.scatter_add_(0, tids, centered * centered)
+    stds = torch.sqrt((m2 / (counts - 1.0).clamp(min=1.0)).clamp(min=0.0))
+    norm_adv = (centered / (stds[tids] + 1e-8)).to(advantage.dtype)
 
     if is_ppo:
         ratio = torch.exp(old_action_neglog_probs_batch - action_neglog_probs)
-        surr1 = advantage * ratio
-        surr2 = advantage * torch.clamp(ratio, 1.0 - curr_e_clip, 1.0 + curr_e_clip)
+        surr1 = norm_adv * ratio
+        surr2 = norm_adv * torch.clamp(ratio, 1.0 - curr_e_clip, 1.0 + curr_e_clip)
         a_loss = torch.max(-surr1, -surr2)
     else:
-        a_loss = (action_neglog_probs * advantage)
+        a_loss = (action_neglog_probs * norm_adv)
 
     return a_loss
 
 
 class MTA2CAgent(A2CAgent):
+    _supports_torch_compile = True
+
     def __init__(self, base_name, params):
         a2c_common.ContinuousA2CBase.__init__(self, base_name, params)
         obs_shape = self.obs_shape
@@ -86,11 +106,31 @@ class MTA2CAgent(A2CAgent):
         
         self.model = self.network.build(build_config)
         self.model.to(self.ppo_device)
+        self.num_tasks = int(torch.unique(self.all_task_indices).shape[0])
         self.states = None
         self.init_rnn_from_model(self.model)
         self.last_lr = float(self.last_lr)
         self.bound_loss_type = self.config.get('bound_loss_type', 'bound') # 'regularisation' or 'bound'
-        self.optimizer = optim.Adam(self.model.parameters(), float(self.last_lr), eps=1e-08, weight_decay=self.weight_decay)
+        use_fused_adam = str(self.ppo_device).startswith('cuda')
+        self.optimizer = optim.Adam(
+            self.model.parameters(),
+            float(self.last_lr),
+            eps=1e-08,
+            weight_decay=self.weight_decay,
+            fused=use_fused_adam,
+        )
+
+        # Compile the feedforward actor-critic network + PPO actor loss in-place (preserves state_dict keys)
+        if not self._supports_torch_compile:
+            params.setdefault('config', {})['torch_compile'] = False
+        self.use_torch_compile = (
+            bool(self.config.get('use_torch_compile', True))
+            and self._supports_torch_compile
+            and str(self.ppo_device).startswith('cuda')
+            and not self.is_rnn
+        )
+        if self.use_torch_compile and hasattr(self.model, 'a2c_network'):
+            self.model.a2c_network.compile()
 
         if self.has_central_value:
             cv_config = {
@@ -125,7 +165,7 @@ class MTA2CAgent(A2CAgent):
 
         self.has_value_loss = self.use_experimental_cv or not self.has_central_value
         self.algo_observer.after_init(self)
-        self.actor_loss_func = actor_loss_mt
+        self.actor_loss_func = torch.compile(actor_loss_mt) if self.use_torch_compile else actor_loss_mt
 
     def restore(self, fn):
         # weights = torch.load(fn, map_location=self.device)
@@ -269,12 +309,10 @@ class MTA2CAgent(A2CAgent):
         advantages = returns - values
 
         if self.normalize_value:
-            for tid in torch.unique(task_indices):
-                self.value_mean_stds[tid.item()].train()
-                mask = task_indices == tid
-                values[mask] = self.value_mean_stds[tid.item()](values[mask])
-                returns[mask] = self.value_mean_stds[tid.item()](returns[mask])
-                self.value_mean_stds[tid.item()].eval()
+            self.value_mean_stds.train()
+            values = self.value_mean_stds(values, task_indices)
+            returns = self.value_mean_stds(returns, task_indices)
+            self.value_mean_stds.eval()
 
         advantages = torch.sum(advantages, axis=1)
 
@@ -316,9 +354,9 @@ class MTA2CAgent(A2CAgent):
             else:
                 perm = torch.arange(len(advantages), device=advantages.device)
         elif self.shuffle_data:
-            perm = torch.randperm(len(advantages))
+            perm = torch.randperm(len(advantages), device=advantages.device)
         else:
-            perm = torch.arange(len(advantages))
+            perm = torch.arange(len(advantages), device=advantages.device)
         dataset_dict = {}
         dataset_dict['old_values'] = values[perm]
         dataset_dict['old_logp_actions'] = neglogpacs[perm]
@@ -461,7 +499,15 @@ class MTA2CAgent(A2CAgent):
             mu = res_dict['mus']
             sigma = res_dict['sigmas']
 
-            a_loss = self.actor_loss_func(old_action_log_probs_batch, action_log_probs, advantage, self.ppo, curr_e_clip, task_indices)
+            a_loss = self.actor_loss_func(
+                old_action_log_probs_batch,
+                action_log_probs,
+                advantage,
+                self.ppo,
+                curr_e_clip,
+                task_indices,
+                self.num_tasks,
+            )
 
             if self.has_value_loss:
                 c_loss = common_losses.critic_loss(self.model, value_preds_batch, values, curr_e_clip, return_batch, self.clip_value).squeeze(-1)
@@ -662,9 +708,7 @@ class MTA2CAgent(A2CAgent):
             kls.append(av_kls)
             self.diagnostics.mini_epoch(self, mini_ep)
             if self.normalize_input:
-                for k in range(len(self.model.running_mean_stds)):
-                  self.model.running_mean_stds[k].eval()
-                # self.model.running_mean_std.eval()
+                self.model.running_mean_stds.eval()
 
         update_time_end = time.time()
         play_time = play_time_end - play_time_start
@@ -694,6 +738,8 @@ class MTA2CAgent(A2CAgent):
 
 
 class PCGradA2CAgent(MTA2CAgent):
+    _supports_torch_compile = False
+
     def __init__(self, base_name, params):
         super().__init__(base_name, params)
         self.manipulate_actor_gradient = params["config"]["pcgrad"].get("manipulate_actor_gradient", False)
@@ -725,6 +771,8 @@ class PCGradA2CAgent(MTA2CAgent):
 
 
 class CAGradA2CAgent(MTA2CAgent):
+    _supports_torch_compile = False
+
     def __init__(self, base_name, params):
         super().__init__(base_name, params)
         self.manipulate_actor_gradient = params["config"]["cagrad"].get("manipulate_actor_gradient", True)

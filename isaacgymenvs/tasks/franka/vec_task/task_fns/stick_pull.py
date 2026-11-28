@@ -11,22 +11,23 @@ from isaacgymenvs.tasks.reward_utils import _gripper_caging_reward, _sigmoids, h
 
 _DEFAULT_VALUE_AT_MARGIN = .1
 
-@torch.jit.script
 def tolerance_fixed(
     x,
     margin,
     bounds=(0.0, 0.0),
     sigmoid="gaussian",
     value_at_margin=_DEFAULT_VALUE_AT_MARGIN,
+    check_bounds=False,
 ):
-    # type: (Tensor, Tensor, Tuple[float,float], str, float) -> Tensor
+    # type: (Tensor, Tensor, Tuple[float,float], str, float, bool) -> Tensor
     """Fixed tolerance that correctly returns 1.0 when x is within bounds and margin > 0."""
     lower, upper = bounds
     if lower > upper:
         raise ValueError("Lower bound must be <= upper bound.")
-    if (margin < 0).any():
-        b = margin < 0
-        raise ValueError(f"`margin` must be non-negative. Neg at indices {b.nonzero()} with values {margin[b.nonzero()]}")
+    if check_bounds:
+        if (margin < 0).any():
+            b = margin < 0
+            raise ValueError(f"`margin` must be non-negative. Neg at indices {b.nonzero()} with values {margin[b.nonzero()]}")
 
     in_bounds = torch.logical_and(lower <= x, x <= upper)
     d = torch.where(x < lower, lower - x, x - upper) / torch.clamp(margin, min=1e-8)
@@ -181,36 +182,10 @@ def compute_observations(env, env_ids):
     thermos_insertion_pos = thermos_insertion_rigid_body_states[:, :3]
     thermos_rotation_pos = thermos_insertion_rigid_body_states[:, 3:7]
 
-    multi_env_ids_int32 = (self.franka_actor_idx[env_ids]+1).flatten().to(dtype=torch.int32)
-    sk = self.specialized_kwargs['stick_pull']
-
-    # Re-capture init pos for envs that just reset (progress_buf == 0)
-    just_reset = self.progress_buf[env_ids] == 0
-    reset_env_ids = env_ids[just_reset]
-    if len(reset_env_ids) > 0:
-        sk['thermos_insertion_pos_init'][reset_env_ids] = thermos_insertion_pos[just_reset].clone()
-    sk['thermos_insertion_pos'] = thermos_insertion_pos
-    sk['env_ids'] = env_ids
-
-    ################
-
     #### Stick ####
-
     multi_env_ids_int32 = (self.franka_actor_idx[env_ids]+2).flatten().to(dtype=torch.int32)
     stick_pos = self.root_state_tensor[multi_env_ids_int32,:3]
     stick_rot = self.root_state_tensor[multi_env_ids_int32,3:7]
-
-    stick_end_rigid_body_idx = \
-        self.franka_rigid_body_start_idx[env_ids] + self.num_franka_rigid_bodies + self.stick_pull_num_thermos_rigid_bodies + 2
-    stick_end_rigid_body_states = self.rigid_body_states[stick_end_rigid_body_idx].view(-1, 13)
-    stick_end_pos = stick_end_rigid_body_states[:, :3]
-
-    # Re-capture init pos for envs that just reset
-    if len(reset_env_ids) > 0:
-        sk['stick_init_pos'][reset_env_ids] = stick_pos[just_reset].clone()
-    sk['stick_end_pos'] = stick_end_pos
-
-    ################
 
     return torch.cat([
         stick_pos,
@@ -219,39 +194,48 @@ def compute_observations(env, env_ids):
         thermos_rotation_pos,
     ], dim=-1)
 
-@torch.jit.script
 def _stick_is_inserted(handle:torch.Tensor, end_of_stick:torch.Tensor) -> torch.Tensor:
     return torch.logical_and((end_of_stick[:,1] <= (handle[:,1] - 0.02)), \
             torch.logical_and((torch.abs(end_of_stick[:,0] - handle[:,0]) <= 0.040),torch.abs(end_of_stick[:,2] - handle[:,2]) <= 0.040))
 
-@torch.jit.script
 def compute_reward(
-        reset_buf: torch.Tensor, progress_buf: torch.Tensor, actions: torch.Tensor, franka_dof_pos: torch.Tensor,
-        franka_lfinger_pos: torch.Tensor, franka_rfinger_pos: torch.Tensor, max_episode_length: float, 
-        init_tcp: torch.Tensor, target_pos: torch.Tensor, stick_pos: torch.Tensor, obj_init_pos: torch.Tensor, specialized_kwargs: Dict[str,torch.Tensor]
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    
-    # initialize variables not in standard parameters passed in
+    reset_buf: torch.Tensor,
+    progress_buf: torch.Tensor,
+    actions: torch.Tensor,
+    franka_dof_pos: torch.Tensor,
+    franka_lfinger_pos: torch.Tensor,
+    franka_rfinger_pos: torch.Tensor,
+    max_episode_length: float,
+    init_tcp: torch.Tensor,
+    target_pos: torch.Tensor,
+    object_states: torch.Tensor,
+    obj_init_pos: torch.Tensor,
+    last_rand_vecs: torch.Tensor,
+    rigid_body_states: torch.Tensor,
+    dof_state: torch.Tensor,
+    rb_start_idx: torch.Tensor,
+    dof_start_idx: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     TARGET_RADIUS = .05
     _STICK_TARGET_RADIUS = .05
+    stick_pos = object_states[:, 0:3]
+    handle = object_states[:, 7:10]
+    end_of_stick = rigid_body_states[rb_start_idx + 22, 0:3]
+
     tcp = (franka_lfinger_pos + franka_rfinger_pos) / 2
-    env_ids = specialized_kwargs['env_ids']
-    stick_init_pos = specialized_kwargs['stick_init_pos'][env_ids]
+    stick_init_pos = last_rand_vecs[:, 0:3]
+    container_init_pos = obj_init_pos
 
-    container_init_pos = specialized_kwargs['thermos_insertion_pos_init'][env_ids]
-
-    # define the handle as the insertion pos
-    handle = specialized_kwargs['thermos_insertion_pos']
-    handle_to_target = torch.norm(target_pos - handle, dim=-1) 
-
-    # define relevant distances from stick
+    handle_to_target = torch.norm(target_pos - handle, dim=-1)
     tcp_to_stick = torch.norm(stick_pos - tcp, dim=-1)
-    yz_scaling = specialized_kwargs['yz_scaling']
-    end_of_stick = specialized_kwargs['stick_end_pos']
 
-    # Guide stick center toward the handle
-    stick_to_handle = torch.norm((stick_pos - handle) * yz_scaling, dim=-1)
-    stick_to_handle_margin = torch.norm((stick_init_pos - container_init_pos) * yz_scaling, dim=-1)
+    diff_curr = stick_pos - handle
+    diff_curr[:, 2] *= 2.0
+    stick_to_handle = torch.norm(diff_curr, dim=-1)
+
+    diff_init = stick_init_pos - container_init_pos
+    diff_init[:, 2] *= 2.0
+    stick_to_handle_margin = torch.norm(diff_init, dim=-1)
     stick_in_place = tolerance_fixed(
         stick_to_handle,
         bounds=(0.0, _STICK_TARGET_RADIUS),

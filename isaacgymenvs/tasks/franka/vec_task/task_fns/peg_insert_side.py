@@ -145,37 +145,9 @@ def compute_observations(env, env_ids):
     obj_pos[:,1] -= .02
     obj_quat = peg_grasp_rigid_body_states[:, 3:7]
 
-    # compute peg_head_pos and peg_head_pos_init
-    peg_head_rigid_body_idx = \
-        self.franka_rigid_body_start_idx[env_ids] + self.num_franka_rigid_bodies + 1
-    sk = self.specialized_kwargs['peg_insert_side']
-    peg_head_pos = self.rigid_body_states[peg_head_rigid_body_idx].view(-1, 13)[:,:3]
-
-    # Re-capture init pos for envs that just reset (progress_buf == 0)
-    just_reset = self.progress_buf[env_ids] == 0
-    reset_env_ids = env_ids[just_reset]
-    if len(reset_env_ids) > 0:
-        sk['peg_head_pos_init'][reset_env_ids] = peg_head_pos[just_reset].clone()
-    sk['peg_head_pos'] = peg_head_pos
-    sk['env_ids'] = env_ids
-
     multi_env_ids_int32 = (self.franka_actor_idx[env_ids]+2).flatten().to(dtype=torch.int32)
     peg_block_pos = self.root_state_tensor[multi_env_ids_int32,:3]
     peg_block_quat = self.root_state_tensor[multi_env_ids_int32,3:7]
-
-    # compute four corners of peg block hole
-    brc_col_box_1_rigid_body_idx = \
-        self.franka_rigid_body_start_idx[env_ids] + self.num_franka_rigid_bodies + self.num_peg_insert_side_peg_bodies + 3
-    tlc_col_box_1_rigid_body_idx = \
-        self.franka_rigid_body_start_idx[env_ids] + self.num_franka_rigid_bodies + self.num_peg_insert_side_peg_bodies + 4
-    brc_col_box_2_rigid_body_idx = \
-        self.franka_rigid_body_start_idx[env_ids] + self.num_franka_rigid_bodies + self.num_peg_insert_side_peg_bodies + 5
-    tlc_col_box_2_rigid_body_idx = \
-        self.franka_rigid_body_start_idx[env_ids] + self.num_franka_rigid_bodies + self.num_peg_insert_side_peg_bodies + 6
-    sk['brc_col_box_1_pos'] = self.rigid_body_states[brc_col_box_1_rigid_body_idx].view(-1, 13)[:,:3]
-    sk['tlc_col_box_1_pos'] = self.rigid_body_states[tlc_col_box_1_rigid_body_idx].view(-1, 13)[:,:3]
-    sk['brc_col_box_2_pos'] = self.rigid_body_states[brc_col_box_2_rigid_body_idx].view(-1, 13)[:,:3]
-    sk['tlc_col_box_2_pos'] = self.rigid_body_states[tlc_col_box_2_rigid_body_idx].view(-1, 13)[:,:3]
 
     return torch.cat([
         obj_pos,
@@ -184,29 +156,48 @@ def compute_observations(env, env_ids):
         peg_block_quat
     ], dim=-1)
 
-@torch.jit.script
 def compute_reward(
-        reset_buf: torch.Tensor, progress_buf: torch.Tensor, actions: torch.Tensor, franka_dof_pos: torch.Tensor,
-        franka_lfinger_pos: torch.Tensor, franka_rfinger_pos: torch.Tensor, max_episode_length: float, 
-        init_tcp: torch.Tensor, target_pos: torch.Tensor, obj_pos: torch.Tensor, obj_init_pos: torch.Tensor, specialized_kwargs: Dict[str,torch.Tensor]
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    
+    reset_buf: torch.Tensor,
+    progress_buf: torch.Tensor,
+    actions: torch.Tensor,
+    franka_dof_pos: torch.Tensor,
+    franka_lfinger_pos: torch.Tensor,
+    franka_rfinger_pos: torch.Tensor,
+    max_episode_length: float,
+    init_tcp: torch.Tensor,
+    target_pos: torch.Tensor,
+    object_states: torch.Tensor,
+    obj_init_pos: torch.Tensor,
+    last_rand_vecs: torch.Tensor,
+    rigid_body_states: torch.Tensor,
+    dof_state: torch.Tensor,
+    rb_start_idx: torch.Tensor,
+    dof_start_idx: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     TARGET_RADIUS = 0.05
-    tlc_col_box_1 = specialized_kwargs['tlc_col_box_1_pos']
-    brc_col_box_1 = specialized_kwargs['brc_col_box_1_pos']
-    tlc_col_box_2 = specialized_kwargs['tlc_col_box_2_pos']
-    brc_col_box_2 = specialized_kwargs['brc_col_box_2_pos']
+    obj_pos = object_states[:, 0:3]
 
-    obj_head = specialized_kwargs['peg_head_pos']
-    env_ids = specialized_kwargs['env_ids']
-    peg_head_pos_init = specialized_kwargs['peg_head_pos_init'][env_ids]
-    scale = specialized_kwargs["scale"]
+    obj_head = rigid_body_states[rb_start_idx + 17, 0:3]
+    brc_col_box_1 = rigid_body_states[rb_start_idx + 23, 0:3]
+    tlc_col_box_1 = rigid_body_states[rb_start_idx + 24, 0:3]
+    brc_col_box_2 = rigid_body_states[rb_start_idx + 25, 0:3]
+    tlc_col_box_2 = rigid_body_states[rb_start_idx + 26, 0:3]
+
+    peg_head_pos_init = obj_init_pos.clone()
+    peg_head_pos_init[:, 1] += 0.10
 
     tcp = (franka_lfinger_pos + franka_rfinger_pos) / 2
-    tcp_to_obj = torch.norm(obj_pos - tcp,dim=-1)
-    obj_to_target = torch.norm((obj_head - target_pos) * scale,dim=-1)
+    tcp_to_obj = torch.norm(obj_pos - tcp, dim=-1)
 
-    in_place_margin = torch.norm((peg_head_pos_init - target_pos)* scale, dim=-1)
+    diff_curr = obj_head - target_pos
+    diff_curr[:, 0] *= 2.0
+    diff_curr[:, 2] *= 2.0
+    obj_to_target = torch.norm(diff_curr, dim=-1)
+
+    diff_init = peg_head_pos_init - target_pos
+    diff_init[:, 0] *= 2.0
+    diff_init[:, 2] *= 2.0
+    in_place_margin = torch.norm(diff_init, dim=-1)
     in_place = tolerance(
         obj_to_target,
         bounds=(0.0, TARGET_RADIUS),

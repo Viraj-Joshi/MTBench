@@ -1,0 +1,19 @@
+defaults:
+  - meta-world-mt-base-PPO
+  - _self_
+
+params:
+  network:
+    name: simba_v2_a2c
+    actor:
+      hidden_dim: 256
+      num_blocks: 1
+    critic:
+      hidden_dim: ${.....critic_hidden_dim}
+      num_blocks: 2
+
+  config:
+    mixed_precision: True
+    save_frequency: 5000
+    learn_task_embedding: ${....learn_task_embedding}
+    task_embedding_dim: 32

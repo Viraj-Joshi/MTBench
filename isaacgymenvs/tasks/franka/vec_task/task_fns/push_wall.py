@@ -147,15 +147,26 @@ def compute_observations(env, env_ids):
     ], dim=-1)
 
 
-@torch.jit.script
 def compute_reward(
-        reset_buf: torch.Tensor, progress_buf: torch.Tensor, actions: torch.Tensor, franka_dof_pos: torch.Tensor,
-        franka_lfinger_pos: torch.Tensor, franka_rfinger_pos: torch.Tensor, max_episode_length: float,
-        init_tcp: torch.Tensor, target_pos: torch.Tensor, obj: torch.Tensor, obj_init_pos: torch.Tensor, specialized_kwargs: Dict[str,torch.Tensor]
+    reset_buf: torch.Tensor,
+    progress_buf: torch.Tensor,
+    actions: torch.Tensor,
+    franka_dof_pos: torch.Tensor,
+    franka_lfinger_pos: torch.Tensor,
+    franka_rfinger_pos: torch.Tensor,
+    max_episode_length: float,
+    init_tcp: torch.Tensor,
+    target_pos: torch.Tensor,
+    object_states: torch.Tensor,
+    obj_init_pos: torch.Tensor,
+    last_rand_vecs: torch.Tensor,
+    rigid_body_states: torch.Tensor,
+    dof_state: torch.Tensor,
+    rb_start_idx: torch.Tensor,
+    dof_start_idx: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     TARGET_RADIUS = 0.05
-    midpoint = specialized_kwargs['midpoint']
-    in_place_scaling = specialized_kwargs['in_place_scaling']
+    obj = object_states[:, 0:3]
 
     tcp = (franka_lfinger_pos + franka_rfinger_pos) / 2
     tcp_to_obj = torch.norm(obj - tcp, dim=-1)
@@ -180,12 +191,8 @@ def compute_reward(
         medium_density=True
     )
 
-    # Y-only asymmetric shaping: dynamic target X always equals actual target X
-    # (preserves +X gradient everywhere). Dynamic target Y is clamped at peak_y
-    # before the wall, then linearly fades to target_y as obj_x moves from
-    # wall_x to target_x. This makes in_place peak at the actual target.
-    wall_x = midpoint[0]
-    peak_y = midpoint[1]
+    wall_x = 0.02
+    peak_y = 0.25
 
     fade_range = torch.clamp(target_pos[:, 0] - wall_x, min=0.05)
     fade = torch.clamp((obj[:, 0] - wall_x) / fade_range, 0.0, 1.0)
@@ -193,13 +200,13 @@ def compute_reward(
     dynamic_target = target_pos.clone()
     dynamic_target[:, 1] = dynamic_targ_y
 
-    path_dist = torch.norm((obj - dynamic_target) * in_place_scaling, dim=-1)
+    path_dist = torch.norm(obj - dynamic_target, dim=-1)
 
     init_fade = torch.clamp((obj_init_pos[:, 0] - wall_x) / fade_range, 0.0, 1.0)
     init_dynamic_targ_y = peak_y * (1.0 - init_fade) + target_pos[:, 1] * init_fade
     init_dynamic_target = target_pos.clone()
     init_dynamic_target[:, 1] = init_dynamic_targ_y
-    init_path_dist = torch.norm((obj_init_pos - init_dynamic_target) * in_place_scaling, dim=-1)
+    init_path_dist = torch.norm(obj_init_pos - init_dynamic_target, dim=-1)
 
     in_place = tolerance(path_dist, bounds=(0.0, TARGET_RADIUS), margin=init_path_dist, sigmoid="long_tail")
 

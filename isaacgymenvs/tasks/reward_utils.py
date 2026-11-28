@@ -2,7 +2,6 @@
 import torch
 import math
 
-@torch.jit.script
 def _sigmoids(x, value_at_1, sigmoid):
     # type: (Tensor, float, str) -> Tensor
     """Returns 1 when `x` == 0, between 0 and 1 otherwise.
@@ -71,91 +70,57 @@ def _sigmoids(x, value_at_1, sigmoid):
         raise ValueError(f"Unknown sigmoid type {sigmoid}.")
 
 _DEFAULT_VALUE_AT_MARGIN = .1
-@torch.jit.script
+
 def tolerance(
     x,
     margin,
     bounds=(0.0, 0.0),
     sigmoid="gaussian",
     value_at_margin=_DEFAULT_VALUE_AT_MARGIN,
+    check_bounds=False,
 ):
-    # type: (Tensor, Tensor, Tuple[float,float], str, float) -> Tensor
-    """Returns 1 when `x` falls inside the bounds, between 0 and 1 otherwise.
-
-    Args:
-        x: A torch tensor.
-        bounds: A tuple of floats specifying inclusive `(lower, upper)` bounds for
-        the target interval. These can be infinite if the interval is unbounded
-        at one or both ends, or they can be equal to one another if the target
-        value is exact.
-        margin: Tensor. Parameter that controls how steeply the output decreases as
-        `x` moves out-of-bounds for each environment.
-        * If `margin == 0` then the output will be 0 for all values of `x`
-            outside of `bounds`.
-        * If `margin > 0` then the output will decrease sigmoidally with
-            increasing distance from the nearest bound.
-        sigmoid: String, choice of sigmoid type. Valid values are: 'gaussian',
-        'linear', 'hyperbolic', 'long_tail', 'cosine', 'tanh_squared'.
-        value_at_margin: A float between 0 and 1 specifying the output value when
-        the distance from `x` to the nearest bound is equal to `margin`. Ignored
-        if `margin == 0`.
-
-    Returns:
-        A float or numpy array with values between 0.0 and 1.0.
-
-    Raises:
-        ValueError: If `bounds[0] > bounds[1]`.
-        ValueError: If `margin` is negative.
-    """
+    # type: (Tensor, Tensor, Tuple[float,float], str, float, bool) -> Tensor
+    """Returns 1 when `x` falls inside the bounds, between 0 and 1 otherwise."""
     lower, upper = bounds
     if lower > upper:
         raise ValueError("Lower bound must be <= upper bound.")
-    # margin = margin.clamp(min=0)
-    if (margin < 0).any():
-        b = margin < 0
-        raise ValueError(f"`margin` must be non-negative. Neg at indices {b.nonzero()} with values {margin[b.nonzero()]}")
+    if check_bounds:
+        if (margin < 0).any():
+            b = margin < 0
+            raise ValueError(f"`margin` must be non-negative. Neg at indices {b.nonzero()} with values {margin[b.nonzero()]}")
 
     in_bounds = torch.logical_and(lower <= x, x <= upper)
     value = torch.where((margin==0) & (in_bounds), 1.0, 0.0)
 
     d = torch.where(x < lower, lower - x, x - upper) / margin
     value = torch.where((margin > 0) & (in_bounds), value, _sigmoids(d, value_at_margin, sigmoid))
-    if torch.logical_or(value < 0, value > 1).any():
-        raise ValueError(f"tolerance must range between 0 and 1. Outside bounds at indices {value.nonzero()} with values {value[value.nonzero()]}")
+    if check_bounds:
+        if torch.logical_or(value < 0, value > 1).any():
+            raise ValueError(f"tolerance must range between 0 and 1. Outside bounds at indices {value.nonzero()} with values {value[value.nonzero()]}")
     return value
 
-@torch.jit.script
-def hamacher_product(a, b):
+def hamacher_product(a, b, check_bounds=False):
     """The hamacher (t-norm) product of a and b.
 
     computes (a * b) / ((a + b) - (a * b))
-
-    Args:
-        a (tensor): 1st term of hamacher product.
-        b (tensor): 2nd term of hamacher product.
-
-    Raises:
-        ValueError: a and b must range between 0 and 1
-
-    Returns:
-        tensor: The hammacher product of a and b
     """
-    # type: (Tensor, Tensor) -> Tensor
-    if torch.logical_or(a < 0, a > 1).any():
-        cond = (a < 0.0) | (a > 1.0)
-        raise ValueError(f"a must range between 0 and 1 at indices {cond.nonzero()} with values {a[cond.nonzero()]}")
-    if torch.logical_or(b < 0, b > 1).any():
-        cond = (b < 0.0) | (b > 1.0)
-        raise ValueError(f"b must range between 0 and 1 at indices {cond.nonzero()} with values {b[cond.nonzero()]}")
+    # type: (Tensor, Tensor, bool) -> Tensor
+    if check_bounds:
+        if torch.logical_or(a < 0, a > 1).any():
+            cond = (a < 0.0) | (a > 1.0)
+            raise ValueError(f"a must range between 0 and 1 at indices {cond.nonzero()} with values {a[cond.nonzero()]}")
+        if torch.logical_or(b < 0, b > 1).any():
+            cond = (b < 0.0) | (b > 1.0)
+            raise ValueError(f"b must range between 0 and 1 at indices {cond.nonzero()} with values {b[cond.nonzero()]}")
 
     denominator = (a + b) - (torch.mul(a, b))
-    h_prod = torch.where(denominator>0,((torch.mul(a, b)) / denominator),0)
+    h_prod = torch.where(denominator>0,((torch.mul(a, b)) / denominator),0.0)
 
-    if torch.logical_or(h_prod < 0, h_prod > 1).any():
-        raise ValueError(f"hamacher product must range between 0 and 1. Outside bounds at indices {h_prod.nonzero()} with values {h_prod[h_prod.nonzero()]}")
+    if check_bounds:
+        if torch.logical_or(h_prod < 0, h_prod > 1).any():
+            raise ValueError(f"hamacher product must range between 0 and 1. Outside bounds at indices {h_prod.nonzero()} with values {h_prod[h_prod.nonzero()]}")
     return h_prod
 
-@torch.jit.script
 def _gripper_caging_reward(
     obj_pos,
     franka_lfinger_pos,
@@ -252,17 +217,12 @@ def _gripper_caging_reward(
 
     # MARK: X-Z gripper information for caging reward-----------------------
     tcp = tcp_center
-    xz = [1, 2]
 
-    # Compared to the caging_y reward, caging_xz is simple. The margin is
-    # constant (something in the 0.3 to 0.5 range) and x shrinks as the
-    # gripper moves towards the object. After picking up the object, the
-    # reward is maximized and changes very little
-    caging_xz_margin = torch.norm(obj_init_pos[:,xz] - init_tcp[:,xz],dim=-1)
-    
+    # Use contiguous slice `1:3` instead of list `[1, 2]` (which triggers H2D `cudaMemcpy` in TorchScript!)
+    caging_xz_margin = torch.norm(obj_init_pos[:, 1:3] - init_tcp[:, 1:3], dim=-1)
     caging_xz_margin -= xz_thresh
     caging_xz = tolerance(
-        torch.norm(tcp[:,xz] - obj_pos[:,xz],dim=-1),  # "x" in the description above
+        torch.norm(tcp[:, 1:3] - obj_pos[:, 1:3], dim=-1),  # "x" in the description above
         bounds=(0.0, xz_thresh),
         margin=caging_xz_margin,  # "margin" in the description above
         sigmoid="long_tail",
@@ -298,11 +258,9 @@ def _gripper_caging_reward(
 
     return caging_and_gripping
 
-@torch.jit.script
 def in_range(a:torch.Tensor, b:torch.Tensor, c:torch.Tensor) -> torch.Tensor:
     return torch.where(c>=b,(b <= a) & (a <= c), (c <= a) & (a <= b))
 
-@torch.jit.script
 def rect_prism_tolerance(curr:torch.Tensor, zero:torch.Tensor, one:torch.Tensor) -> torch.Tensor:
     """Computes a reward if curr is inside a rectangular prism region.
 

@@ -6,21 +6,21 @@ from copy import deepcopy
 
 from rl_games.algos_torch import network_builder
 
+from isaacgymenvs.learning.networks.base_a2c_builder import (
+    BaseContinuousA2CNetwork,
+    BaseMTBuilder,
+    MultiHeadLinear,
+)
 import isaacgymenvs.learning.networks.moe_layer as moe_layer
 from isaacgymenvs.learning.networks.soft_modularized_network import weight_init
 
 from typing import List, Tuple
 
-class CAREA2CBuilder(network_builder.NetworkBuilder):
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        return
 
-    def load(self, params):
-        self.params = params
-
-    class Network(network_builder.NetworkBuilder.BaseNetwork):
+class CAREA2CBuilder(BaseMTBuilder):
+    class Network(BaseContinuousA2CNetwork):
         def __init__(self, params, **kwargs):
+            super().__init__()
             action_dim = kwargs.pop('actions_num')
             obs_shape = kwargs.pop('input_shape')
             self.value_size = kwargs.pop('value_size', 1)
@@ -28,179 +28,71 @@ class CAREA2CBuilder(network_builder.NetworkBuilder):
             unique_task_indices = torch.unique(kwargs.pop('task_indices'))
             task_embedding_dim = kwargs.pop('task_embedding_dim')
             ordered_task_names = kwargs.pop('ordered_task_names')
-            device = kwargs.pop('device')
-
-            # get the dim of the real part of the obs
+            kwargs.pop('device', None)
             true_obs_dim = obs_shape[0] - task_embedding_dim
 
-            network_builder.NetworkBuilder.BaseNetwork.__init__(self)
-            self.load(params)
-        
+            self.load_common_params(params)
+            enc_cfg = params['encoder']
+            ctx_cfg = params['context_encoder']
+            attn_cfg = params['attention']
+            care_cfg = params['care']
+            enc_d2rl = enc_cfg.get('d2rl', False)
 
             encoder_args = {
-                'input_size' : true_obs_dim, 
-                'num_experts' : self.num_experts,
-                'D' : self.encoder_D, 
-                'num_layers' : self.encoder_num_layers,
-                'activation' : self.encoder_activation, 
-                'norm_func_name' : self.encoder_normalization,
-                'dense_func' : torch.nn.Linear,
-                'd2rl' : self.encoder_d2rl,
-                'norm_only_first_layer' : self.encoder_norm_only_first_layer,
-                'temperature' : self.temperature,
+                'input_size': true_obs_dim,
+                'num_experts': enc_cfg['num_experts'],
+                'D': enc_cfg['D'],
+                'num_layers': enc_cfg['num_layers'],
+                'activation': enc_cfg['activation'],
+                'norm_func_name': self.normalization,
+                'dense_func': torch.nn.Linear,
+                'd2rl': enc_d2rl,
+                'norm_only_first_layer': enc_cfg.get('norm_only_first_layer', False),
+                'temperature': enc_cfg['temperature'],
             }
-
             context_encoder_args = {
-                'input_size' : None,                            # assigned in ContextEncoder
-                'units' : self.context_encoder_units,           # hidden layer sizes
-                'activation' : self.context_encoder_activation,
-                'dense_func' : torch.nn.Linear,
-                'context_encoder_bias' : self.context_encoder_bias,
-                'path_to_load_from' : self.path_to_load_from,
+                'input_size': None,
+                'units': ctx_cfg['units'],
+                'activation': ctx_cfg['activation'],
+                'dense_func': torch.nn.Linear,
+                'context_encoder_bias': ctx_cfg['bias'],
+                'path_to_load_from': ctx_cfg['path_to_load_from'],
                 'ordered_task_names': ordered_task_names,
             }
-
             attention_args = {
-                'input_size' : self.encoder_D,
-                'units' : self.attention_units,
-                'activation' : self.attention_activation,
-                'dense_func' : torch.nn.Linear,
-                'd2rl' : self.encoder_d2rl,
-                'initializer' : self.attention_initializer,
+                'input_size': enc_cfg['D'],
+                'units': attn_cfg['units'],
+                'activation': attn_cfg['activation'],
+                'dense_func': torch.nn.Linear,
+                'd2rl': enc_d2rl,
+                'initializer': attn_cfg['initializer'],
             }
-
             network_args = {
-                'input_size' : self.encoder_D + self.context_encoder_units[-1],
-                'units' : self.care_units,
-                'activation' : self.care_activation,
-                'dense_func' : torch.nn.Linear,
-                'd2rl' : self.encoder_d2rl,
-                'initializer' : self.care_initializer,
-                'multi_head' : self.multi_head,
-                'unique_task_indices' : unique_task_indices,
+                'input_size': enc_cfg['D'] + ctx_cfg['units'][-1],
+                'units': care_cfg['units'],
+                'activation': care_cfg['activation'],
+                'dense_func': torch.nn.Linear,
+                'd2rl': enc_d2rl,
+                'initializer': care_cfg['initializer'],
+                'multi_head': enc_cfg['multi_head'],
+                'unique_task_indices': unique_task_indices,
             }
-            
+
             if not self.separate:
-                print("Building Shared Actor and Critic")
-                self.actor = self._build_shared_care_network(action_dim, self.value_size, context_encoder_args, encoder_args, attention_args, network_args)
-            else:
-                print("Building Separate Actor")
-                self.actor = self._build_care_network(action_dim, context_encoder_args, encoder_args, attention_args, network_args)
-                
-                print("Building Separate Critic")    
-                self.critic = self._build_care_network(self.value_size, context_encoder_args, encoder_args, attention_args, network_args)
-            
-            if not self.is_continuous:
-                raise ValueError("Only continuous actions are supported as of now")
-            
-            if self.is_continuous:
-                self.sigma_act = self.activations_factory.create(self.space_config['sigma_activation']) 
-                sigma_init = self.init_factory.create(**self.space_config['sigma_init'])
+                raise NotImplementedError("Shared Actor-Critic network not implemented yet")
 
-                if self.fixed_sigma:
-                    self.sigma = nn.Parameter(torch.zeros(action_dim, requires_grad=True, dtype=torch.float32), requires_grad=True)
-                else:
-                    self.sigma = torch.nn.Linear(self.D, action_dim)
+            print("Building Separate Actor")
+            self.actor = CAREPPONetwork(
+                action_dim, context_encoder_args.copy(), encoder_args.copy(), attention_args.copy(), network_args.copy()
+            )
+            print("Building Separate Critic")
+            self.critic = CAREPPONetwork(
+                self.value_size, context_encoder_args.copy(), encoder_args.copy(), attention_args.copy(), network_args.copy()
+            )
 
-            if self.is_continuous:
-                if self.fixed_sigma:
-                    sigma_init(self.sigma)
-                else:
-                    sigma_init(self.sigma.weight)  
+            self._init_continuous_sigma(action_dim, head_in_dim=enc_cfg['D'])
 
-        def forward(self, obs_dict):
-            obs = obs_dict['obs']
-            states = obs_dict.get('states', None)
-            dones = obs_dict.get('dones', None)
-            bptt_len = obs_dict.get('bptt_len', 0)
-
-            if self.separate:
-                mu = self.actor(obs)
-                value = self.critic(obs)
-
-                if self.is_continuous:
-                    if self.fixed_sigma:
-                        sigma = mu * 0.0 + self.sigma_act(self.sigma)
-                    else:
-                        raise NotImplementedError("Only fixed sigma supported")
-                        # sigma = self.sigma_act(self.sigma(a_out))
-
-                    return mu, sigma, value, states
-            else:      
-                mu, value = self.actor(obs)
-
-                if self.fixed_sigma:
-                    sigma = self.sigma_act(self.sigma)
-                
-                return mu, mu*0 + sigma, value, states
-        
-        def _build_care_network(self, output_dim, context_encoder_args, encoder_args, attention_args, network_args):
-            return CAREPPONetwork(output_dim, context_encoder_args.copy(), encoder_args.copy(), attention_args.copy(), network_args.copy())
-
-        def _build_shared_care_network(self, actor_output_dim, critic_output_dim, context_encoder_args, encoder_args, attention_args, network_args):
-            raise NotImplementedError("Shared Actor-Critic network not implemented yet")
-                    
-        def is_separate_critic(self):
-            return self.separate
-
-        def is_rnn(self):
-            pass
-
-        def get_default_rnn_state(self):
-            pass
-            
-        def load(self, params):
-            self.separate = params.get('separate', False)
-            self.num_experts = params['encoder']['num_experts']
-            self.encoder_D = params['encoder']['D']
-            self.encoder_num_layers = params['encoder']['num_layers']
-            self.encoder_activation = params['encoder']['activation']
-            self.initializer = params['encoder']['initializer']
-            self.multi_head = params['encoder']['multi_head']
-            self.temperature = params['encoder']['temperature']
-            self.agg_activation = params['encoder'].get('agg_activation',['relu','relu'])
-            self.encoder_d2rl = params['encoder'].get('d2rl', False)
-            self.encoder_norm_only_first_layer = params['encoder'].get('norm_only_first_layer', False)
-            self.encoder_normalization = params.get('normalization', None)
-
-            self.care_units = params['care']['units']
-            self.care_activation = params['care']['activation']
-            self.care_initializer = params['care']['initializer']
-            self.care_value_activation = params.get('value_activation', 'None')
-
-            self.has_space = 'space' in params
-            self.central_value = params.get('central_value', False)
-            self.joint_obs_actions_config = params.get('joint_obs_actions', None)
-
-            self.attention_units = params['attention']['units']
-            self.attention_activation = params['attention']['activation']
-            self.attention_initializer = params['attention']['initializer']
-
-            self.context_encoder_units = params['context_encoder']['units']
-            self.context_encoder_activation = params['context_encoder']['activation']
-            self.context_encoder_initializer = params['context_encoder']['initializer']
-            self.context_encoder_bias = params['context_encoder']['bias']
-            self.path_to_load_from = params['context_encoder']['path_to_load_from']
-
-            if self.has_space:
-                self.is_multi_discrete = 'multi_discrete'in params['space']
-                self.is_discrete = 'discrete' in params['space']
-                self.is_continuous = 'continuous'in params['space']
-                if self.is_continuous:
-                    self.space_config = params['space']['continuous']
-                    self.fixed_sigma = self.space_config['fixed_sigma']
-                elif self.is_discrete:
-                    self.space_config = params['space']['discrete']
-                elif self.is_multi_discrete:
-                    self.space_config = params['space']['multi_discrete']
-            else:
-                self.is_discrete = False
-                self.is_continuous = False
-                self.is_multi_discrete = False
-
-    def build(self, name, **kwargs):
-        net = CAREA2CBuilder.Network(self.params, **kwargs)
-        return net
+    network_cls = Network
     
 
 class CAREPPONetwork(network_builder.NetworkBuilder.BaseNetwork):
@@ -247,26 +139,7 @@ class CAREPPONetwork(network_builder.NetworkBuilder.BaseNetwork):
 
         n_contexts = len(self.unique_task_indices)
         if self.multi_head:
-            self._output_heads = nn.ModuleList([])
-            # multihead architecture
-            for c in range(n_contexts):
-                head = nn.Sequential()
-
-                input_size = network_args['units'][-1]
-                for _ in range(n_head_layers):
-                    layer = nn.Linear(input_size, n_head_D)
-                    nn.init.xavier_uniform_(layer.weight,gain=nn.init.calculate_gain('relu'))
-                    head.add_module(f"head_{c}_layer_{i}",layer)
-                    head.add_module(f"head_{c}_act_{i}",nn.ReLU())
-                    
-                    input_size = n_head_D
-                
-                output_layer = nn.Linear(input_size, output_dim)
-                nn.init.xavier_uniform_(output_layer.weight,
-                                    gain=nn.init.calculate_gain('linear'))
-                head.add_module(f"head_{c}_out",output_layer)
-                
-                self._output_heads.append(head)
+            self._output_head = MultiHeadLinear(n_contexts, network_args['units'][-1], output_dim)
         else:
             self.head = nn.Linear(network_args['units'][-1], output_dim)
             nn.init.xavier_uniform_(self.head.weight, gain=nn.init.calculate_gain('linear'))
@@ -311,13 +184,7 @@ class CAREPPONetwork(network_builder.NetworkBuilder.BaseNetwork):
         # (B, self.network out dim)
 
         if self.multi_head:
-            f = torch.zeros((obs.shape[0],self.output_dim), dtype=torch.float32, device=obs.device)
-
-            # select the task-specific head 
-            for i, task_idx in enumerate(self.unique_task_indices):
-                mask = task_indices == task_idx
-                if mask.any(): # this batch may not have all tasks
-                    f[mask] = self._output_heads[i](z_obs[mask])
+            f = self._output_head(z_obs, task_indices)
         else:
             f = self.head(z_obs)
     
@@ -377,5 +244,10 @@ class ContextEncoder(network_builder.NetworkBuilder.BaseNetwork):
                     layer.bias = None
                 nn.init.xavier_uniform_(layer.weight, gain=nn.init.calculate_gain('relu'))
 
-    def forward(self, embedding):
-        return self.mlp(self.embedding(embedding))
+    def forward(self, task_indices: torch.Tensor) -> torch.Tensor:
+        # Evaluate the 768->1536->768->50->50 encoder on the T unique tasks once per forward pass
+        x = self.embedding[0].weight
+        x = self.embedding[1](x)
+        x = self.embedding[2](x)
+        all_contexts = self.mlp(x)
+        return all_contexts[task_indices]
