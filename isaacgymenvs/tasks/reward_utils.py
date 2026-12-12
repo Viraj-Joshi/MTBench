@@ -90,10 +90,9 @@ def tolerance(
             raise ValueError(f"`margin` must be non-negative. Neg at indices {b.nonzero()} with values {margin[b.nonzero()]}")
 
     in_bounds = torch.logical_and(lower <= x, x <= upper)
-    value = torch.where((margin==0) & (in_bounds), 1.0, 0.0)
-
-    d = torch.where(x < lower, lower - x, x - upper) / margin
-    value = torch.where((margin > 0) & (in_bounds), value, _sigmoids(d, value_at_margin, sigmoid))
+    d = torch.where(x < lower, lower - x, x - upper) / torch.clamp(margin, min=1e-8)
+    sigmoid_value = _sigmoids(d, value_at_margin, sigmoid)
+    value = torch.where(in_bounds, torch.ones_like(x), torch.where(margin > 0, sigmoid_value, torch.zeros_like(x)))
     if check_bounds:
         if torch.logical_or(value < 0, value > 1).any():
             raise ValueError(f"tolerance must range between 0 and 1. Outside bounds at indices {value.nonzero()} with values {value[value.nonzero()]}")
@@ -166,54 +165,34 @@ def _gripper_caging_reward(
     left_pad = franka_lfinger_pos
     right_pad = franka_rfinger_pos
 
-    # get current positions of left and right pads (Y axis)
-    pad_y_lr = torch.hstack((left_pad[:,0].unsqueeze(-1), right_pad[:,0].unsqueeze(-1)))
-    # compare *current* pad positions with *current* obj position (Y axis)
-    pad_to_obj_lr = torch.abs(pad_y_lr - obj_pos[:,0].unsqueeze(-1))
-    # compare *current* pad positions with *initial* obj position (Y axis)
-    pad_to_objinit_lr = torch.abs(pad_y_lr - obj_init_pos[:,0].unsqueeze(-1))
+    # Compare *current* pad positions with *current* obj position along X (finger separation axis).
+    # Require the two pads to STRADDLE obj_pos[:, 0] (one on +X side, one on -X side) rather than
+    # taking abs(), which otherwise rewards a closed fist parked 2-4cm behind the object.
+    dl = left_pad[:, 0] - obj_pos[:, 0]
+    dr = right_pad[:, 0] - obj_pos[:, 0]
+    pad_hi = torch.maximum(dl, dr)
+    pad_lo = -torch.minimum(dl, dr)
 
-    # Compute the left/right caging rewards. This is crucial for success,
-    # yet counterintuitive mathematically because we invented it
-    # accidentally.
-    #
-    # Before touching the object, `pad_to_obj_lr` ("x") is always separated
-    # from `caging_lr_margin` ("the margin") by some small number,
-    # `pad_success_thresh`.
-    #
-    # When far away from the object:
-    #       x = margin + pad_success_thresh
-    #       --> Thus x is outside the margin, yielding very small reward.
-    #           Here, any variation in the reward is due to the fact that
-    #           the margin itself is shifting.
-    # When near the object (within pad_success_thresh):
-    #       x = pad_success_thresh - margin
-    #       --> Thus x is well within the margin. As long as x > obj_radius,
-    #           it will also be within the bounds, yielding maximum reward.
-    #           Here, any variation in the reward is due to the gripper
-    #           moving *too close* to the object (i.e, blowing past the
-    #           obj_radius bound).
-    #
-    # Therefore, before touching the object, this is very nearly a binary
-    # reward -- if the gripper is between obj_radius and pad_success_thresh,
-    # it gets maximum reward. Otherwise, the reward very quickly falls off.
-    #
-    # After grasping the object and moving it away from initial position,
-    # x remains (mostly) constant while the margin grows considerably. This
-    # penalizes the agent if it moves *back* toward `obj_init_pos`, but
-    # offers no encouragement for leaving that position in the first place.
-    # That part is left to the reward functions of individual environments.
-    caging_lr_margin = torch.abs(pad_to_objinit_lr - pad_success_thresh)
-    caging_lr = [
-        tolerance(
-            pad_to_obj_lr[:,i],  # "x" in the description above
-            bounds=(obj_radius, pad_success_thresh),
-            margin=caging_lr_margin[:,i],  # "margin" in the description above
-            sigmoid="long_tail",
-        )
-        for i in range(2)
-    ]
-    caging_y = hamacher_product(caging_lr[0],caging_lr[1])
+    dl_init = torch.abs(left_pad[:, 0] - obj_init_pos[:, 0])
+    dr_init = torch.abs(right_pad[:, 0] - obj_init_pos[:, 0])
+    hi_init = torch.where(dl >= dr, dl_init, dr_init)
+    lo_init = torch.where(dl <= dr, dl_init, dr_init)
+    caging_hi_margin = torch.abs(hi_init - pad_success_thresh)
+    caging_lo_margin = torch.abs(lo_init - pad_success_thresh)
+
+    caging_hi = tolerance(
+        pad_hi,
+        bounds=(obj_radius, pad_success_thresh),
+        margin=caging_hi_margin,
+        sigmoid="long_tail",
+    )
+    caging_lo = tolerance(
+        pad_lo,
+        bounds=(obj_radius, pad_success_thresh),
+        margin=caging_lo_margin,
+        sigmoid="long_tail",
+    )
+    caging_y = hamacher_product(caging_hi, caging_lo)
 
     # MARK: X-Z gripper information for caging reward-----------------------
     tcp = tcp_center
@@ -229,8 +208,10 @@ def _gripper_caging_reward(
     )
 
     # MARK: Closed-extent gripper information for caging reward-------------
+    # Franka gripper closes with negative action[:, -1] and opens with positive action[:, -1].
+    closing_effort = -actions[:, -1]
     gripper_closed = (
-        torch.minimum(torch.maximum(torch.zeros_like(actions[:,-1]), actions[:,-1]),torch.ones_like(actions[:,-1]) * desired_gripper_effort)/desired_gripper_effort
+        torch.minimum(torch.maximum(torch.zeros_like(closing_effort), closing_effort), torch.ones_like(closing_effort) * desired_gripper_effort) / desired_gripper_effort
     )
     
     # MARK: Combine components----------------------------------------------
@@ -254,7 +235,9 @@ def _gripper_caging_reward(
             margin=reach_margin,
             sigmoid="long_tail",
         )
-        caging_and_gripping = (caging_and_gripping + reach) / 2
+        # Include `caging` as an intermediate stage between `reach` and `caging_and_gripping`
+        # so open-finger straddling strictly dominates approaching with a closed fist.
+        caging_and_gripping = (caging_and_gripping + caging + reach) / 3
 
     return caging_and_gripping
 

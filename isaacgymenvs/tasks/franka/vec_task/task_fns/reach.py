@@ -150,19 +150,25 @@ def compute_reward(
 
     tcp = (franka_lfinger_pos + franka_rfinger_pos) / 2
 
-    tcp_to_target = torch.norm(tcp-target_pos,dim=-1)
-    in_place_margin = torch.norm(tcp_init - target_pos,dim=-1)
+    tcp_to_target = torch.norm(tcp - target_pos, dim=-1)
+    in_place_margin = torch.clamp(torch.norm(tcp_init - target_pos, dim=-1), min=0.05)
     in_place = tolerance(
         tcp_to_target,
-        bounds=(0.0, TARGET_RADIUS),
+        bounds=(0.0, 0.01),
         margin=in_place_margin,
         sigmoid="long_tail",
     )
+    fine_place = tolerance(
+        tcp_to_target,
+        bounds=(0.0, 0.01),
+        margin=torch.full_like(tcp_to_target, 0.08),
+        sigmoid="gaussian",
+    )
 
-    rewards = in_place * .01
+    rewards = (in_place + fine_place) * .05
 
     success = tcp_to_target <= TARGET_RADIUS
-    rewards = torch.where(success, 10, rewards)
+    rewards = torch.where(success, 10.0 + 2.0 * fine_place, rewards)
 
     # reset upon success or max_iterations reached
     reset_buf = torch.where(success | (progress_buf >= max_episode_length - 1), torch.ones_like(reset_buf), reset_buf)

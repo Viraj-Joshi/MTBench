@@ -45,16 +45,24 @@ def actor_loss_mt(
     tids = task_indices.to(torch.long).view(-1)
     T = num_tasks if num_tasks > 0 else int(tids.max().item()) + 1
     adv_f = advantage.float()
-    counts = torch.zeros(T, dtype=adv_f.dtype, device=adv_f.device)
-    counts.scatter_add_(0, tids, torch.ones_like(adv_f))
-    sums = torch.zeros(T, dtype=adv_f.dtype, device=adv_f.device)
-    sums.scatter_add_(0, tids, adv_f)
-    means = sums / counts.clamp(min=1.0)
-    centered = adv_f - means[tids]
-    m2 = torch.zeros(T, dtype=adv_f.dtype, device=adv_f.device)
-    m2.scatter_add_(0, tids, centered * centered)
-    stds = torch.sqrt((m2 / (counts - 1.0).clamp(min=1.0)).clamp(min=0.0))
-    norm_adv = (centered / (stds[tids] + 1e-8)).to(advantage.dtype)
+    if T == 1:
+        # Avoid TorchInductor scatter_add_ miscompilation on size-1 output buffers (PyTorch 2.4)
+        mean = adv_f.mean()
+        centered = adv_f - mean
+        denom = max(adv_f.numel() - 1, 1)
+        std = torch.sqrt((centered * centered).sum() / float(denom))
+        norm_adv = (centered / (std + 1e-8)).to(advantage.dtype)
+    else:
+        counts = torch.zeros(T, dtype=adv_f.dtype, device=adv_f.device)
+        counts.scatter_add_(0, tids, torch.ones_like(adv_f))
+        sums = torch.zeros(T, dtype=adv_f.dtype, device=adv_f.device)
+        sums.scatter_add_(0, tids, adv_f)
+        means = sums / counts.clamp(min=1.0)
+        centered = adv_f - means[tids]
+        m2 = torch.zeros(T, dtype=adv_f.dtype, device=adv_f.device)
+        m2.scatter_add_(0, tids, centered * centered)
+        stds = torch.sqrt((m2 / (counts - 1.0).clamp(min=1.0)).clamp(min=0.0))
+        norm_adv = (centered / (stds[tids] + 1e-8)).to(advantage.dtype)
 
     if is_ppo:
         ratio = torch.exp(old_action_neglog_probs_batch - action_neglog_probs)

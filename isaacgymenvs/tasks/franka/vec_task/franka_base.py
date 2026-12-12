@@ -158,6 +158,11 @@ class FrankaBaseEnvV2(VecTask):
         self.max_episode_length = self.cfg["env"]["episodeLength"]
 
         self.action_scale = self.cfg["env"]["actionScale"]
+        self.control_mode = self.cfg["env"].get("controlMode", "pd_ee_delta_pos")
+        if self.control_mode not in ("pd_ee_delta_pos", "pd_joint_delta_pos"):
+            raise ValueError(f"Unsupported Franka control mode {self.control_mode!r}")
+        self.joint_delta_control = self.control_mode == "pd_joint_delta_pos"
+        self.joint_action_scale = float(self.cfg["env"].get("jointActionScale", 0.1))
         self.reset_noise = self.cfg["env"].get("resetNoise", .1)
         self.aggregate_mode = self.cfg["env"]["aggregateMode"]
 
@@ -182,7 +187,8 @@ class FrankaBaseEnvV2(VecTask):
 
         self.dt = self.cfg['sim']['dt']
 
-        num_obs = 39
+        self._task_embedding_offset = 53 if self.joint_delta_control else 39
+        num_obs = self._task_embedding_offset
         if self.cfg["env"]["taskEmbedding"]:
             num_obs += len(set(self.cfg["env"]["tasks"]))
             
@@ -191,7 +197,7 @@ class FrankaBaseEnvV2(VecTask):
             assert self.cfg["env"]["numEnvs"]%self.meta_batch_size==0, "numEnvs should be divisible by metaBatchSize"
         
         # change in 3D space of the end-effector followed by a normalized torque that the gripper fingers should appl
-        num_actions = 4
+        num_actions = 8 if self.joint_delta_control else 4
 
         self.cfg["env"]["numObservations"] = num_obs
         self.cfg["env"]["numActions"] = num_actions
@@ -324,8 +330,14 @@ class FrankaBaseEnvV2(VecTask):
             self.obs_buf[:, 36:39].zero_()
         else:
             self.obs_buf[:, 36:39].copy_(self.target_pos)
+        if self.joint_delta_control:
+            arm_ids = self._franka_arm_dof_idx_long
+            position = self.dof_state[arm_ids, 0].view(self.num_envs, 7)
+            target = self.dof_targets_all[arm_ids, 0].view(self.num_envs, 7)
+            self.obs_buf[:, 39:46].copy_(position)
+            self.obs_buf[:, 46:53].copy_(target - position)
         if self._task_embedding_enabled:
-            self.obs_buf[:, 39:].copy_(self.task_embedding)
+            self.obs_buf[:, self._task_embedding_offset:].copy_(self.task_embedding)
 
     def _finalize_reward_buf(self):
         if not self.termination_on_success:
@@ -405,21 +417,26 @@ class FrankaBaseEnvV2(VecTask):
         # Copy in-place into persistent `self.actions` (avoids a per-step allocation)
         self.actions.copy_(actions)
 
-        u_eef_delta = self.actions[:, :-1]
-        u_gripper = self.actions[:, -1] * 100.0  # Map from [-1, 1] to [-100, 100]
-
-        j_eef = self.jacobian[:, 7, :, :7]  # panda_hand_joint connects last link to panda hand
-        cur_targets = self.dof_targets_all[self._franka_arm_dof_idx_long, 0].view(self.num_envs, 7)
-
-        targets = _damped_ls_ik_pos(
-            j_eef,
-            u_eef_delta,
-            self.action_scale,
-            cur_targets,
-            self.franka_dof_lower_limits[:-2],
-            self.franka_dof_upper_limits[:-2],
-            self._ik_lmbda_eye,
-        )
+        u_gripper = self.actions[:, -1] * 100.0
+        lower = self.franka_dof_lower_limits[:7]
+        upper = self.franka_dof_upper_limits[:7]
+        arm_ids = self._franka_arm_dof_idx_long
+        if self.joint_delta_control:
+            position = self.dof_state[arm_ids, 0].view(self.num_envs, 7)
+            targets = torch.clamp(
+                position + self.actions[:, :7] * self.joint_action_scale, lower, upper
+            )
+        else:
+            current_targets = self.dof_targets_all[arm_ids, 0].view(self.num_envs, 7)
+            targets = _damped_ls_ik_pos(
+                self.jacobian[:, 7, :, :7],
+                self.actions[:, :3],
+                self.action_scale,
+                current_targets,
+                lower,
+                upper,
+                self._ik_lmbda_eye,
+            )
 
         self.dof_targets_all.view(-1).index_copy_(0, self._franka_arm_dof_idx_long, targets.reshape(-1))
 

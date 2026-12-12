@@ -185,7 +185,7 @@ def compute_reward(
     )
 
     rewards = in_place_and_object_grasped
-    rewards = torch.where((tcp_to_obj < .02) & (tcp_opened > 0 ) & ((obj_pos[:,2]-.01) > obj_init_pos[:,2]), rewards + 1.0 + 5.0 * in_place, rewards)*.01
+    rewards = torch.where((tcp_to_obj < .04) & (tcp_opened > 0 ) & ((obj_pos[:,2]-.01) > obj_init_pos[:,2]), rewards + 1.0 + 5.0 * in_place, rewards)*.01
 
     success = obj_to_target < TARGET_RADIUS
     rewards = torch.where(success, 10, rewards)

@@ -194,7 +194,8 @@ def compute_reward(
         sigmoid="gaussian",
     )
     
-    gripper_closed = torch.minimum(torch.maximum(torch.zeros_like(actions[:,-1]),actions[:,-1]),torch.ones_like(actions[:,-1]))
+    closing_effort = -actions[:, -1]
+    gripper_closed = torch.minimum(torch.maximum(torch.zeros_like(closing_effort), closing_effort), torch.ones_like(closing_effort))
 
     reach = hamacher_product(reach, gripper_closed)
 
