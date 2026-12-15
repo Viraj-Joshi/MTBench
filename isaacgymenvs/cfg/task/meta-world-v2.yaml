@@ -16,7 +16,10 @@ env:
   aggregateMode: 3
 
   actionScale: .01 # meta-world uses .01
+  controlMode: "pd_joint_delta_pos"
+  jointActionScale: 0.1
   resetNoise: .15
+  robotResetPose: common_home
   
   tasks: ${...task_id}
   taskEnvCount: ${...task_counts}

@@ -147,15 +147,26 @@ def compute_observations(env, env_ids):
     ], dim=-1)
 
 
-@torch.jit.script
 def compute_reward(
-        reset_buf: torch.Tensor, progress_buf: torch.Tensor, actions: torch.Tensor, franka_dof_pos: torch.Tensor,
-        franka_lfinger_pos: torch.Tensor, franka_rfinger_pos: torch.Tensor, max_episode_length: float,
-        init_tcp: torch.Tensor, target_pos: torch.Tensor, obj: torch.Tensor, obj_init_pos: torch.Tensor, specialized_kwargs: Dict[str,torch.Tensor]
+    reset_buf: torch.Tensor,
+    progress_buf: torch.Tensor,
+    actions: torch.Tensor,
+    franka_dof_pos: torch.Tensor,
+    franka_lfinger_pos: torch.Tensor,
+    franka_rfinger_pos: torch.Tensor,
+    max_episode_length: float,
+    init_tcp: torch.Tensor,
+    target_pos: torch.Tensor,
+    object_states: torch.Tensor,
+    obj_init_pos: torch.Tensor,
+    last_rand_vecs: torch.Tensor,
+    rigid_body_states: torch.Tensor,
+    dof_state: torch.Tensor,
+    rb_start_idx: torch.Tensor,
+    dof_start_idx: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     TARGET_RADIUS = 0.05
-    midpoint = specialized_kwargs['midpoint']
-    in_place_scaling = specialized_kwargs['in_place_scaling']
+    obj = object_states[:, 0:3]
 
     tcp = (franka_lfinger_pos + franka_rfinger_pos) / 2
     tcp_to_obj = torch.norm(obj - tcp, dim=-1)
@@ -180,12 +191,8 @@ def compute_reward(
         medium_density=True
     )
 
-    # Y-only asymmetric shaping: dynamic target X always equals actual target X
-    # (preserves +X gradient everywhere). Dynamic target Y is clamped at peak_y
-    # before the wall, then linearly fades to target_y as obj_x moves from
-    # wall_x to target_x. This makes in_place peak at the actual target.
-    wall_x = midpoint[0]
-    peak_y = midpoint[1]
+    wall_x = 0.02
+    peak_y = 0.25
 
     fade_range = torch.clamp(target_pos[:, 0] - wall_x, min=0.05)
     fade = torch.clamp((obj[:, 0] - wall_x) / fade_range, 0.0, 1.0)
@@ -193,26 +200,22 @@ def compute_reward(
     dynamic_target = target_pos.clone()
     dynamic_target[:, 1] = dynamic_targ_y
 
-    path_dist = torch.norm((obj - dynamic_target) * in_place_scaling, dim=-1)
+    path_dist = torch.norm(obj - dynamic_target, dim=-1)
 
     init_fade = torch.clamp((obj_init_pos[:, 0] - wall_x) / fade_range, 0.0, 1.0)
     init_dynamic_targ_y = peak_y * (1.0 - init_fade) + target_pos[:, 1] * init_fade
     init_dynamic_target = target_pos.clone()
     init_dynamic_target[:, 1] = init_dynamic_targ_y
-    init_path_dist = torch.norm((obj_init_pos - init_dynamic_target) * in_place_scaling, dim=-1)
+    init_path_dist = torch.norm(obj_init_pos - init_dynamic_target, dim=-1)
 
     in_place = tolerance(path_dist, bounds=(0.0, TARGET_RADIUS), margin=init_path_dist, sigmoid="long_tail")
 
     pushing = (tcp_to_obj < 0.04) & (tcp_opened > 0)
     displacement_bonus = torch.clamp((obj[:, 0] - obj_init_pos[:, 0]) / 0.25, 0.0, 1.0)
 
-    # Y-clearance gate: before the wall, the entire pushing bonus (constant + x progress)
-    # is gated by how far Y has ascended toward the wall's half-length (wall spans
-    # Y∈[-0.12,+0.12]). Gating the constant term too prevents the agent from collecting
-    # free reward for pressing into the wall center. After the wall, gate opens fully so
-    # in_place can drive the Y descent.
-    WALL_HALF_Y = 0.13
-    y_clearance = torch.clamp(obj[:, 1] / WALL_HALF_Y, 0.0, 1.0)
+    # Gate forward progress by lateral clearance at the original wall.
+    wall_half_y = 0.13
+    y_clearance = torch.clamp(obj[:, 1] / wall_half_y, 0.0, 1.0)
     before_wall = obj[:, 0] < wall_x
     x_gate = torch.where(before_wall, y_clearance, torch.ones_like(y_clearance))
 
@@ -220,7 +223,7 @@ def compute_reward(
     # progress independent of in_place. Without this, the policy stalls at the
     # +Y apex because in_place peaks at dyn_tgt_y=peak_y and kinematics make
     # sideways +X motion costly in Y.
-    above_wall = obj[:, 1] > WALL_HALF_Y
+    above_wall = obj[:, 1] > wall_half_y
     x_span = torch.clamp(target_pos[:, 0] - obj_init_pos[:, 0], min=0.05)
     x_progress = torch.clamp((obj[:, 0] - obj_init_pos[:, 0]) / x_span, 0.0, 1.0)
     traversal_bonus = above_wall.float() * x_progress
@@ -249,7 +252,7 @@ def reset_env(env, tid, env_ids, random_reset_space):
         size=(len(env_ids), random_reset_space.low.size),
     ).astype(np.float64), device=self.device)
 
-    if torch.all(self.last_rand_vecs[env_ids]==0) and self.fixed:
+    if torch.all(self.last_rand_vecs[env_ids] == 0) and self.fixed:
         self.last_rand_vecs[env_ids] = last_rand_vecs
     elif not self.fixed:
         self.last_rand_vecs[env_ids] = last_rand_vecs

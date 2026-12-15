@@ -5,7 +5,7 @@ Here are the differences with the original Meta-World. In general, most reward f
 | Task | Assets | Notes |
 |---|---| --- |
 | assembly | peg is fixed to table to make task easier|
-| basketball | basketball is a box because IsaacGym has a physics issue with sphere|
+| basketball | 3 cm radius sphere with a wider collision rim for Isaac Gym|
 | bin_picking | |
 | box_close | | top lid placed -.05 in x from original implementation to give space to lift lid without hitting base|
 | button_press_topdown | |

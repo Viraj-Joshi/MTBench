@@ -74,8 +74,9 @@ def create_envs(
     # obj is used for handle_press placement
     goal_low = (0, 0, 0)
     goal_high = (0, 0, 0)
-    obj_low = (.2, -.1, self._table_surface_pos[2]+handle_press_height/2)
-    obj_high = (.3, .1, self._table_surface_pos[2]+handle_press_height/2)
+    # Leave room for the fixture behind its sampled root on the 80 cm tabletop.
+    obj_low = (0.18, -.1, self._table_surface_pos[2]+handle_press_height/2)
+    obj_high = (0.28, .1, self._table_surface_pos[2]+handle_press_height/2)
 
     goal_space = spaces.Box(np.array(goal_low),np.array(goal_high))
     random_reset_space = spaces.Box(
@@ -150,13 +151,25 @@ def compute_observations(env, env_ids):
     ], dim=-1)
 
 
-@torch.jit.script
 def compute_reward(
-    reset_buf: torch.Tensor, progress_buf: torch.Tensor, actions: torch.Tensor, franka_dof_pos: torch.Tensor,
-    franka_lfinger_pos: torch.Tensor, franka_rfinger_pos: torch.Tensor, max_episode_length: float, 
-    tcp_init: torch.Tensor, target_pos: torch.Tensor, obj_pos: torch.Tensor, obj_init_pos: torch.Tensor, specialized_kwargs: Dict[str,torch.Tensor]
+    reset_buf: torch.Tensor,
+    progress_buf: torch.Tensor,
+    actions: torch.Tensor,
+    franka_dof_pos: torch.Tensor,
+    franka_lfinger_pos: torch.Tensor,
+    franka_rfinger_pos: torch.Tensor,
+    max_episode_length: float,
+    tcp_init: torch.Tensor,
+    target_pos: torch.Tensor,
+    object_states: torch.Tensor,
+    obj_init_pos: torch.Tensor,
+    last_rand_vecs: torch.Tensor,
+    rigid_body_states: torch.Tensor,
+    dof_state: torch.Tensor,
+    rb_start_idx: torch.Tensor,
+    dof_start_idx: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-
+    obj_pos = object_states[:, 0:3]
     TARGET_RADIUS = .005 # changed from .05 to make task harder
 
     tcp = (franka_lfinger_pos + franka_rfinger_pos) / 2

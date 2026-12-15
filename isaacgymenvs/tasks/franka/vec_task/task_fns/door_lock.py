@@ -46,8 +46,8 @@ def create_envs(
         door_dof_upper_limits.append(door_dof_props['upper'][i])
         # door_dof_props['damping'][i] = 10.0
     
-    self.door_dof_lower_limits = to_torch(door_dof_lower_limits, device=self.device)
-    self.door_dof_upper_limits = to_torch(door_dof_upper_limits, device=self.device)
+    self.door_lock_dof_lower_limits = to_torch(door_dof_lower_limits, device=self.device)
+    self.door_lock_dof_upper_limits = to_torch(door_dof_upper_limits, device=self.device)
 
     # Define start pose for door (going to be reset anyway)
     door_height = .3
@@ -155,40 +155,56 @@ def compute_observations(env, env_ids):
     ], dim=-1)
 
 
-@torch.jit.script
 def compute_reward(
-    reset_buf, progress_buf, actions, franka_dof_pos, franka_lfinger_pos, franka_rfinger_pos, max_episode_length,
-    tcp_init, target_pos, obj, obj_init_pos, specialized_kwargs
-):
-     # type: (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, float, Tensor, Tensor, Tensor, Tensor, Dict[str,Tensor]) -> Tuple[Tensor, Tensor, Tensor]
-     
+    reset_buf: torch.Tensor,
+    progress_buf: torch.Tensor,
+    actions: torch.Tensor,
+    franka_dof_pos: torch.Tensor,
+    franka_lfinger_pos: torch.Tensor,
+    franka_rfinger_pos: torch.Tensor,
+    max_episode_length: float,
+    tcp_init: torch.Tensor,
+    target_pos: torch.Tensor,
+    object_states: torch.Tensor,
+    obj_init_pos: torch.Tensor,
+    last_rand_vecs: torch.Tensor,
+    rigid_body_states: torch.Tensor,
+    dof_state: torch.Tensor,
+    rb_start_idx: torch.Tensor,
+    dof_start_idx: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     LOCK_LENGTH = .1
-    scale = specialized_kwargs["scale"]
+    obj = object_states[:, 0:3]
 
+    # Target 5 mm into the lock bar and zero near_lock if tcp drops >1 cm underneath the bar:
+    # blocks both hovering above (strict downward gradient onto the bar) and sneaking underneath.
     tcp = (franka_lfinger_pos + franka_rfinger_pos) / 2
+    lock_press_target = obj.clone()
+    lock_press_target[:, 2] -= 0.005
+    tcp_to_obj = torch.norm(lock_press_target - tcp, dim=-1)
 
-    tcp_to_obj = torch.norm((obj - tcp)*scale, dim=-1)
-    tcp_to_obj_init = torch.norm((obj- tcp_init)*scale, dim=-1)
+    lock_press_init = obj_init_pos.clone()
+    lock_press_init[:, 2] -= 0.005
+    tcp_to_obj_init = torch.norm(lock_press_init - tcp_init, dim=-1)
 
     obj_to_target = torch.abs(target_pos[:,2] - obj[:,2])
 
-    gripper_distance_apart = torch.norm(franka_rfinger_pos-franka_lfinger_pos,dim=-1)
-    tcp_opened = torch.clip(gripper_distance_apart/.095,0.0,1.0)
-
     near_lock = tolerance(
         tcp_to_obj,
-        bounds=(0.0, 0.01),
+        bounds=(0.0, 0.005),
         margin=tcp_to_obj_init,
         sigmoid="long_tail",
     )
+    near_lock = torch.where(tcp[:, 2] >= obj[:, 2] - 0.01, near_lock, torch.zeros_like(near_lock))
     lock_pressed = tolerance(
         obj_to_target,
         bounds=(0.0, 0.005),
-        margin= torch.ones_like(obj_to_target) * LOCK_LENGTH,
-        sigmoid="long_tail",
+        margin=torch.ones_like(obj_to_target) * LOCK_LENGTH,
+        sigmoid="linear",
+        value_at_margin=0.0,
     )
 
-    rewards = (2 * hamacher_product(tcp_opened, near_lock) + 8 * lock_pressed) * .01
+    rewards = (0.5 * near_lock + 9.5 * lock_pressed) * .01
     
     success = (obj_to_target <= 0.02)
     rewards = torch.where(success,10,rewards)
@@ -248,7 +264,7 @@ def reset_env(env,tid, env_ids, random_reset_space):
     door_dof_idxs_long = (self.franka_dof_start_idx[env_ids]+self.num_franka_dofs).flatten().to(dtype=torch.long)
 
     all_pos = torch.zeros_like(self.dof_state)
-    all_pos[...,0][door_dof_idxs_long] =  self.door_dof_lower_limits
+    all_pos[...,0][door_dof_idxs_long] = self.door_lock_dof_lower_limits
     all_pos[...,1][door_dof_idxs_long] = 0.0
 
     self.dof_state[...,0].flatten().index_copy_(0,door_dof_idxs_long.flatten(),all_pos[...,0][door_dof_idxs_long].flatten())

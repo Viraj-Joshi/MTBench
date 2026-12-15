@@ -121,7 +121,6 @@ def compute_observations(env, env_ids):
     obj_pos = self.root_state_tensor[multi_env_ids_int32,:3]
     obj_rot = self.root_state_tensor[multi_env_ids_int32,3:7]
 
-    sk = self.specialized_kwargs['sweep']
 
     # # Re-capture init pad positions for envs that just reset (progress_buf == 0)
     # just_reset = self.progress_buf[env_ids] == 0
@@ -259,18 +258,29 @@ def compute_observations(env, env_ids):
 
 from isaacgymenvs.tasks.reward_utils import _gripper_caging_reward as default_gripper_caging_reward
 
-@torch.jit.script
 def compute_reward(
-    reset_buf: torch.Tensor, progress_buf: torch.Tensor, actions: torch.Tensor, franka_dof_pos: torch.Tensor,
-    franka_lfinger_pos: torch.Tensor, franka_rfinger_pos: torch.Tensor, max_episode_length: float, 
-    tcp_init: torch.Tensor, target_pos: torch.Tensor, obj_pos: torch.Tensor, obj_init_pos: torch.Tensor, specialized_kwargs: Dict[str,torch.Tensor]
+    reset_buf: torch.Tensor,
+    progress_buf: torch.Tensor,
+    actions: torch.Tensor,
+    franka_dof_pos: torch.Tensor,
+    franka_lfinger_pos: torch.Tensor,
+    franka_rfinger_pos: torch.Tensor,
+    max_episode_length: float,
+    tcp_init: torch.Tensor,
+    target_pos: torch.Tensor,
+    object_states: torch.Tensor,
+    obj_init_pos: torch.Tensor,
+    last_rand_vecs: torch.Tensor,
+    rigid_body_states: torch.Tensor,
+    dof_state: torch.Tensor,
+    rb_start_idx: torch.Tensor,
+    dof_start_idx: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    
+    obj_pos = object_states[:, 0:3]
     TARGET_RADIUS = 0.05
-    scale = specialized_kwargs["scale"]  
 
     tcp = (franka_lfinger_pos + franka_rfinger_pos) / 2
-    obj_to_target  = torch.norm((obj_pos - target_pos)*scale,dim=-1)
+    obj_to_target  = torch.norm((obj_pos - target_pos),dim=-1)
     tcp_to_obj = torch.norm(obj_pos - tcp,dim=-1)
     in_place_margin = torch.norm(obj_init_pos - target_pos,dim=-1)
 

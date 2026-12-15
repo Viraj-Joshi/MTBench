@@ -1,0 +1,53 @@
+<?xml version="1.0"?>
+<robot name="metaworld_table">
+  <material name="tabletop">
+    <color rgba="0.88 0.88 0.88 1"/>
+  </material>
+  <material name="border">
+    <color rgba="0.40 0.43 0.46 1"/>
+  </material>
+
+  <link name="box">
+    <visual name="tabletop">
+      <geometry>
+        <box size="0.80 1.40 0.054"/>
+      </geometry>
+      <material name="tabletop"/>
+    </visual>
+    <collision name="tabletop">
+      <geometry>
+        <box size="0.80 1.40 0.054"/>
+      </geometry>
+    </collision>
+
+    <!-- The borders match the Farama rail dimensions in MTBench's table axes. -->
+    <visual name="near_border">
+      <origin xyz="-0.39 0 0.087"/>
+      <geometry>
+        <box size="0.02 1.40 0.12"/>
+      </geometry>
+      <material name="border"/>
+    </visual>
+    <visual name="far_border">
+      <origin xyz="0.39 0 0.087"/>
+      <geometry>
+        <box size="0.02 1.40 0.12"/>
+      </geometry>
+      <material name="border"/>
+    </visual>
+    <visual name="left_border">
+      <origin xyz="0 0.69 0.087"/>
+      <geometry>
+        <box size="0.76 0.02 0.12"/>
+      </geometry>
+      <material name="border"/>
+    </visual>
+    <visual name="right_border">
+      <origin xyz="0 -0.69 0.087"/>
+      <geometry>
+        <box size="0.76 0.02 0.12"/>
+      </geometry>
+      <material name="border"/>
+    </visual>
+  </link>
+</robot>

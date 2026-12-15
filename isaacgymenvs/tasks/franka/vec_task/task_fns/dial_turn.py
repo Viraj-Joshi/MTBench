@@ -1,3 +1,4 @@
+import math
 import os
 from typing import Dict, Tuple
 
@@ -6,9 +7,15 @@ import numpy as np
 from gym import spaces
 
 from isaacgym import gymutil, gymtorch, gymapi
-from isaacgymenvs.utils.torch_jit_utils import to_torch
-from isaacgymenvs.tasks.reward_utils import _gripper_caging_reward, tolerance, hamacher_product
-from isaacgymenvs.utils.torch_jit_utils import tensor_clamp, to_torch
+from isaacgymenvs.tasks.reward_utils import hamacher_product, tolerance
+from isaacgymenvs.utils.torch_jit_utils import quat_apply, quat_mul, tensor_clamp, to_torch
+
+
+# The old 6 cm test used a 5 cm tip radius and target offset (-3, 0, 3) cm.
+SUCCESS_ANGLE = math.acos(7.0 / 30.0)
+TIP_LOCAL = (0.0, -0.05, 0.035)
+# Near the red marker, on the tangential side that pushes off the lower limit.
+CONTACT_FROM_TIP = (-0.027, 0.012, 0.016)
 
 
 def create_envs(
@@ -128,79 +135,69 @@ def create_envs(
     num_task_dofs = num_object_dofs
     num_task_bodies = num_object_bodies
 
+    self.dial_tip_body_index = self.gym.get_actor_rigid_body_dict(envs[0], objects[0])["dial_tip"]
     return envs, frankas, objects, random_reset_space, num_task_actors, num_task_dofs, num_task_bodies
 
-def _get_pos_objects_dial_turn(dial_pos, dial_dof_pos):
-        dial_center = dial_pos.clone()
-        dial_angle_rad = dial_dof_pos.unsqueeze(-1)
-
-        offset = torch.hstack([-torch.cos(dial_angle_rad), torch.sin(dial_angle_rad), torch.zeros_like(dial_angle_rad)])
-        dial_radius = 0.05
-
-        offset *= dial_radius
-
-        return dial_center + offset
-
 def compute_observations(env, env_ids):
-    self = env
+    dial_ids = env.franka_actor_idx[env_ids] + 1
+    root = env.root_state_tensor[dial_ids]
+    tip_ids = (env.franka_rigid_body_start_idx[env_ids]
+               + env.num_franka_rigid_bodies + env.dial_tip_body_index)
+    tip = env.rigid_body_states[tip_ids]
+    dof_ids = env.franka_dof_start_idx[env_ids] + env.num_franka_dofs
+    angle = env.dof_state[dof_ids, 0]
+    reset_angle = env.dial_dof_lower_limits[0].expand_as(angle)
+    zero = torch.zeros_like(angle)
+    half_angle = reset_angle / 2
+    reset_yaw = torch.stack((zero, zero, half_angle.sin(), half_angle.cos()), dim=-1)
+    reset_quat = quat_mul(root[:, 3:7], reset_yaw)
+    tip_offset = tip.new_tensor(TIP_LOCAL).expand_as(tip[:, :3])
+    contact_offset = tip.new_tensor(CONTACT_FROM_TIP).expand_as(tip[:, :3])
+    reset_contact = root[:, :3] + quat_apply(reset_quat, tip_offset + contact_offset)
+    return torch.cat((
+        tip[:, :7], reset_contact, angle[:, None], reset_angle[:, None], zero[:, None].expand(-1, 2),
+    ), dim=-1)
 
-    dial_pos = self.root_state_tensor[self.franka_actor_idx[env_ids]+1,:3]
-    dial_quat = self.root_state_tensor[self.franka_actor_idx[env_ids]+1,3:7]
 
-    dial_dof_pos_idx = self.franka_dof_start_idx[env_ids] + self.num_franka_dofs
-    dial_dof_pos = self.dof_state[dial_dof_pos_idx,0]
-
-    dial_push_position = _get_pos_objects_dial_turn(dial_pos, dial_dof_pos)
-
-    return torch.cat([
-        dial_push_position,
-        dial_quat,
-        # this scene only has one object, set the other one to be zero
-        torch.zeros_like(dial_push_position),
-        torch.zeros_like(dial_quat),
-    ], dim=-1)
-
-
-# @torch.jit.script
 def compute_reward(
-    reset_buf: torch.Tensor, progress_buf: torch.Tensor, actions: torch.Tensor, franka_dof_pos: torch.Tensor,
-    franka_lfinger_pos: torch.Tensor, franka_rfinger_pos: torch.Tensor, max_episode_length: float, 
-    tcp_init: torch.Tensor, target_pos: torch.Tensor, obj_pos: torch.Tensor, obj_init_pos: torch.Tensor, specialized_kwargs: Dict[str,torch.Tensor]
+    reset_buf: torch.Tensor,
+    progress_buf: torch.Tensor,
+    actions: torch.Tensor,
+    franka_dof_pos: torch.Tensor,
+    franka_lfinger_pos: torch.Tensor,
+    franka_rfinger_pos: torch.Tensor,
+    max_episode_length: float,
+    tcp_init: torch.Tensor,
+    target_pos: torch.Tensor,
+    object_states: torch.Tensor,
+    obj_init_pos: torch.Tensor,
+    last_rand_vecs: torch.Tensor,
+    rigid_body_states: torch.Tensor,
+    dof_state: torch.Tensor,
+    rb_start_idx: torch.Tensor,
+    dof_start_idx: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    TARGET_RADIUS = 0.06 # changed from .07
-    dial_dof_lower = specialized_kwargs["dial_dof_lower_limit"]  # scalar-ish (1,)
-    # reconstruct dial_push_position_init from obj_init_pos + constant dial offset at reset angle
-    dial_radius = 0.05
-    dial_push_position_init = obj_init_pos + torch.stack([
-        -torch.cos(dial_dof_lower) * dial_radius,
-         torch.sin(dial_dof_lower) * dial_radius,
-         torch.zeros_like(dial_dof_lower)], dim=-1)
-
-    dial_push_position = obj_pos.clone()
-    dial_push_position[:,2] += .09
-    dial_push_position[:,1] += -.05
-    dial_push_position[:,0] += .02 
-
+    tip_pos = object_states[:, :3]
+    tip_quat = object_states[:, 3:7]
+    reset_contact = object_states[:, 7:10]
+    angle_error = object_states[:, 10].abs()
+    reset_angle_error = object_states[:, 11].abs()
+    contact_offset = tip_pos.new_tensor(CONTACT_FROM_TIP).expand_as(tip_pos)
+    dial_contact = tip_pos + quat_apply(tip_quat, contact_offset)
     tcp = (franka_lfinger_pos + franka_rfinger_pos) / 2
 
-    target_to_obj = torch.norm(obj_pos - target_pos,dim=-1)
-    target_to_obj_init = torch.norm(dial_push_position_init - target_pos,dim=-1)
-
     in_place = tolerance(
-        target_to_obj,
-        bounds=(0.0, TARGET_RADIUS),
-        margin=torch.abs(target_to_obj_init - TARGET_RADIUS),
+        angle_error,
+        bounds=(0.0, SUCCESS_ANGLE),
+        margin=(reset_angle_error - SUCCESS_ANGLE).clamp_min(1e-6),
         sigmoid="long_tail",
     )
-
     dial_reach_radius = 0.005
-    tcp_to_obj = torch.norm(dial_push_position - tcp,dim=-1)
-    tcp_to_obj_init = torch.norm(dial_push_position_init - tcp_init,dim=-1)
-
     reach = tolerance(
-        tcp_to_obj,
+        torch.linalg.vector_norm(dial_contact - tcp, dim=-1),
         bounds=(0.0, dial_reach_radius),
-        margin=torch.abs(tcp_to_obj_init - dial_reach_radius),
+        margin=(torch.linalg.vector_norm(reset_contact - tcp_init, dim=-1)
+                - dial_reach_radius).clamp_min(1e-6),
         sigmoid="gaussian",
     )
 
@@ -211,8 +208,8 @@ def compute_reward(
     rewards = hamacher_product(reach, in_place) * .01
 
     # reset if dial turns enough
-    success = target_to_obj <= TARGET_RADIUS
-    rewards = torch.where(success, 10, rewards)
+    success = angle_error <= SUCCESS_ANGLE
+    rewards = torch.where(success, 10.0, rewards)
 
     reset_buf = torch.logical_or(success, progress_buf >= max_episode_length - 1).to(reset_buf.dtype)
     return rewards, reset_buf, success
@@ -234,8 +231,11 @@ def reset_env(env,tid, env_ids, random_reset_space):
     # get obj init pos
     self.obj_init_pos[env_ids] = self.last_rand_vecs[env_ids,:3]
 
-    # the target is just the obj init pos offset by the dial rotating
-    self.target_pos[env_ids] = self.obj_init_pos[env_ids].clone() + to_torch([-0.03, 0, 0.03],device=self.device)
+    # The visible target is the real tip position at the desired hinge angle (zero).
+    dial_ids = self.franka_actor_idx[env_ids] + 1
+    root_quat = self.root_state_tensor[dial_ids, 3:7]
+    goal_offset = self.obj_init_pos.new_tensor(TIP_LOCAL).expand(len(env_ids), 3)
+    self.target_pos[env_ids] = self.obj_init_pos[env_ids] + quat_apply(root_quat, goal_offset)
 
     # reset franka
     pos = tensor_clamp(

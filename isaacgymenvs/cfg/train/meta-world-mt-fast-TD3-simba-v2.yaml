@@ -1,0 +1,24 @@
+defaults:
+  - meta-world-mt-fast-TD3
+  - _self_
+
+params:
+  network:
+    name: fast_td3_simbav2
+    actor:
+      hidden_feature: 512
+      num_blocks: 1
+      std_min: 0.001
+      std_max: 0.4
+    critic:
+      hidden_feature: 1024
+      num_blocks: 2
+      num_atoms: 101
+      v_min: -10.0
+      v_max: 10.0
+
+  config:
+    batch_size: 8192
+    actor_learning_rate_end: 3e-5
+    critic_learning_rate_end: 3e-5
+    weight_decay: 0

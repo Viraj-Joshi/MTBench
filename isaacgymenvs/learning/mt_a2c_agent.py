@@ -1,6 +1,7 @@
 from typing import List, Tuple
 
 from datetime import datetime
+import math
 from gym import spaces
 import numpy as np
 import os
@@ -16,11 +17,20 @@ from rl_games.algos_torch import torch_ext
 from rl_games.algos_torch import central_value
 from rl_games.common import a2c_common
 from rl_games.common import common_losses
+from rl_games.common import schedulers
 from rl_games.algos_torch.a2c_continuous import A2CAgent
 from rl_games.common import datasets
 from isaacgymenvs.learning.mt_models import PerTaskRewardNormalizer
 
-from .grad_mani import pcgrad_backward, cagrad_backward
+from .grad_mani import (
+    _project_conflicting_fast,
+    build_vmap_critic_grad_fn,
+    cagrad_backward,
+    extract_critic_chain,
+    pcgrad_backward,
+    vmap_cagrad_critic_backward,
+    vmap_pcgrad_critic_backward,
+)
 
 def swap_and_flatten01(arr):
     """
@@ -32,26 +42,108 @@ def swap_and_flatten01(arr):
     return arr.transpose(0, 1).reshape(s[0] * s[1], *s[2:])
 
 
-def actor_loss_mt(old_action_neglog_probs_batch, action_neglog_probs, advantage, is_ppo, curr_e_clip, task_indices):
-    # normalize advantage by tasks
-    for task_id in torch.unique(task_indices):
-        mask = task_indices == task_id
-        advantage[mask] = (advantage[mask] - advantage[mask].mean()) / (advantage[mask].std() + 1e-8)
+def actor_loss_mt(
+    old_action_neglog_probs_batch,
+    action_neglog_probs,
+    advantage,
+    is_ppo,
+    curr_e_clip,
+    task_indices,
+    num_tasks: int = 0,
+):
+    # Vectorized per-task advantage normalization (zero GPU-CPU syncs, torch.compile-friendly)
+    tids = task_indices.to(torch.long).view(-1)
+    T = num_tasks if num_tasks > 0 else int(tids.max().item()) + 1
+    adv_f = advantage.float()
+    if T == 1:
+        # Avoid TorchInductor scatter_add_ miscompilation on size-1 output buffers (PyTorch 2.4)
+        mean = adv_f.mean()
+        centered = adv_f - mean
+        denom = max(adv_f.numel() - 1, 1)
+        std = torch.sqrt((centered * centered).sum() / float(denom))
+        norm_adv = (centered / (std + 1e-8)).to(advantage.dtype)
+    else:
+        counts = torch.zeros(T, dtype=adv_f.dtype, device=adv_f.device)
+        counts.scatter_add_(0, tids, torch.ones_like(adv_f))
+        sums = torch.zeros(T, dtype=adv_f.dtype, device=adv_f.device)
+        sums.scatter_add_(0, tids, adv_f)
+        means = sums / counts.clamp(min=1.0)
+        centered = adv_f - means[tids]
+        m2 = torch.zeros(T, dtype=adv_f.dtype, device=adv_f.device)
+        m2.scatter_add_(0, tids, centered * centered)
+        stds = torch.sqrt((m2 / (counts - 1.0).clamp(min=1.0)).clamp(min=0.0))
+        norm_adv = (centered / (stds[tids] + 1e-8)).to(advantage.dtype)
 
     if is_ppo:
         ratio = torch.exp(old_action_neglog_probs_batch - action_neglog_probs)
-        surr1 = advantage * ratio
-        surr2 = advantage * torch.clamp(ratio, 1.0 - curr_e_clip, 1.0 + curr_e_clip)
+        surr1 = norm_adv * ratio
+        surr2 = norm_adv * torch.clamp(ratio, 1.0 - curr_e_clip, 1.0 + curr_e_clip)
         a_loss = torch.max(-surr1, -surr2)
     else:
-        a_loss = (action_neglog_probs * advantage)
+        a_loss = (action_neglog_probs * norm_adv)
 
     return a_loss
 
 
+class CappedAdaptiveScheduler(schedulers.RLScheduler):
+    """KL-adaptive LR scheduler with configurable min/max bounds and step factor."""
+
+    def __init__(self, kl_threshold=0.008, min_lr=1e-6, max_lr=1e-2, lr_factor=1.5):
+        super().__init__()
+        self.kl_threshold = float(kl_threshold)
+        self.min_lr = float(min_lr)
+        self.max_lr = float(max_lr)
+        self.lr_factor = float(lr_factor)
+
+    def update(self, current_lr, entropy_coef, epoch, frames, kl_dist, **kwargs):
+        lr = current_lr
+        if kl_dist > (2.0 * self.kl_threshold):
+            lr = max(current_lr / self.lr_factor, self.min_lr)
+        if kl_dist < (0.5 * self.kl_threshold):
+            lr = min(current_lr * self.lr_factor, self.max_lr)
+        return lr, entropy_coef
+
+
+class CosineScheduler(schedulers.RLScheduler):
+    """Epoch-based cosine annealing LR schedule with optional linear warmup."""
+
+    def __init__(self, start_lr, max_epochs, min_lr=1e-4, warmup_epochs=0):
+        super().__init__()
+        self.start_lr = float(start_lr)
+        self.max_epochs = max(int(max_epochs), 1)
+        self.min_lr = float(min_lr)
+        self.warmup_epochs = max(int(warmup_epochs), 0)
+
+    def update(self, current_lr, entropy_coef, epoch, frames, kl_dist, **kwargs):
+        if self.warmup_epochs > 0 and epoch < self.warmup_epochs:
+            lr = self.start_lr * float(epoch + 1) / float(self.warmup_epochs)
+        else:
+            denom = max(self.max_epochs - self.warmup_epochs, 1)
+            progress = min(max((epoch - self.warmup_epochs) / float(denom), 0.0), 1.0)
+            lr = self.min_lr + 0.5 * (self.start_lr - self.min_lr) * (1.0 + math.cos(math.pi * progress))
+        return lr, entropy_coef
+
+
 class MTA2CAgent(A2CAgent):
+    _supports_torch_compile = True
+
     def __init__(self, base_name, params):
         a2c_common.ContinuousA2CBase.__init__(self, base_name, params)
+        lr_schedule = self.config.get('lr_schedule', 'fixed')
+        if lr_schedule == 'adaptive':
+            self.scheduler = CappedAdaptiveScheduler(
+                kl_threshold=self.kl_threshold,
+                min_lr=self.config.get('min_lr', 1e-6),
+                max_lr=self.config.get('max_lr', 1e-2),
+                lr_factor=self.config.get('lr_factor', 1.5),
+            )
+        elif lr_schedule == 'cosine':
+            self.scheduler = CosineScheduler(
+                start_lr=float(self.config['learning_rate']),
+                max_epochs=int(self.max_epochs),
+                min_lr=self.config.get('min_lr', 1e-4),
+                warmup_epochs=self.config.get('warmup_epochs', 0),
+            )
         obs_shape = self.obs_shape
         self.shuffle_data = self.config.get('shuffle_data', False)
         self.normalize_reward = self.config.get('normalize_reward', False)
@@ -86,11 +178,31 @@ class MTA2CAgent(A2CAgent):
         
         self.model = self.network.build(build_config)
         self.model.to(self.ppo_device)
+        self.num_tasks = int(torch.unique(self.all_task_indices).shape[0])
         self.states = None
         self.init_rnn_from_model(self.model)
         self.last_lr = float(self.last_lr)
         self.bound_loss_type = self.config.get('bound_loss_type', 'bound') # 'regularisation' or 'bound'
-        self.optimizer = optim.Adam(self.model.parameters(), float(self.last_lr), eps=1e-08, weight_decay=self.weight_decay)
+        use_fused_adam = str(self.ppo_device).startswith('cuda')
+        self.optimizer = optim.Adam(
+            self.model.parameters(),
+            float(self.last_lr),
+            eps=1e-08,
+            weight_decay=self.weight_decay,
+            fused=use_fused_adam,
+        )
+
+        # Compile the feedforward actor-critic network + PPO actor loss in-place (preserves state_dict keys)
+        if not self._supports_torch_compile:
+            params.setdefault('config', {})['torch_compile'] = False
+        self.use_torch_compile = (
+            bool(self.config.get('use_torch_compile', True))
+            and self._supports_torch_compile
+            and str(self.ppo_device).startswith('cuda')
+            and not self.is_rnn
+        )
+        if self.use_torch_compile and hasattr(self.model, 'a2c_network'):
+            self.model.a2c_network.compile()
 
         if self.has_central_value:
             cv_config = {
@@ -125,7 +237,7 @@ class MTA2CAgent(A2CAgent):
 
         self.has_value_loss = self.use_experimental_cv or not self.has_central_value
         self.algo_observer.after_init(self)
-        self.actor_loss_func = actor_loss_mt
+        self.actor_loss_func = torch.compile(actor_loss_mt) if self.use_torch_compile else actor_loss_mt
 
     def restore(self, fn):
         # weights = torch.load(fn, map_location=self.device)
@@ -133,12 +245,13 @@ class MTA2CAgent(A2CAgent):
         self.set_weights(weights)
 
     def set_weights(self, weights):
+        stripped_to_model_key = {k.replace("_orig_mod.", ""): k for k in self.model.state_dict().keys()}
         new_weight_dict = {}
-        for k in weights['model']:
+        for k, v in weights['model'].items():
             if "value_mean_stds" in k and "critic" in k:  # don't load critic and running mean of the value
                 continue
-            else:
-                new_weight_dict[k] = weights['model'][k]
+            target_k = stripped_to_model_key.get(k.replace("_orig_mod.", ""), k)
+            new_weight_dict[target_k] = v
         self.model.load_state_dict(new_weight_dict, strict=False)
         if self.normalize_input and 'running_mean_std' in weights:
             self.model.running_mean_std.load_state_dict(
@@ -269,12 +382,10 @@ class MTA2CAgent(A2CAgent):
         advantages = returns - values
 
         if self.normalize_value:
-            for tid in torch.unique(task_indices):
-                self.value_mean_stds[tid.item()].train()
-                mask = task_indices == tid
-                values[mask] = self.value_mean_stds[tid.item()](values[mask])
-                returns[mask] = self.value_mean_stds[tid.item()](returns[mask])
-                self.value_mean_stds[tid.item()].eval()
+            self.value_mean_stds.train()
+            values = self.value_mean_stds(values, task_indices)
+            returns = self.value_mean_stds(returns, task_indices)
+            self.value_mean_stds.eval()
 
         advantages = torch.sum(advantages, axis=1)
 
@@ -316,9 +427,9 @@ class MTA2CAgent(A2CAgent):
             else:
                 perm = torch.arange(len(advantages), device=advantages.device)
         elif self.shuffle_data:
-            perm = torch.randperm(len(advantages))
+            perm = torch.randperm(len(advantages), device=advantages.device)
         else:
-            perm = torch.arange(len(advantages))
+            perm = torch.arange(len(advantages), device=advantages.device)
         dataset_dict = {}
         dataset_dict['old_values'] = values[perm]
         dataset_dict['old_logp_actions'] = neglogpacs[perm]
@@ -461,7 +572,15 @@ class MTA2CAgent(A2CAgent):
             mu = res_dict['mus']
             sigma = res_dict['sigmas']
 
-            a_loss = self.actor_loss_func(old_action_log_probs_batch, action_log_probs, advantage, self.ppo, curr_e_clip, task_indices)
+            a_loss = self.actor_loss_func(
+                old_action_log_probs_batch,
+                action_log_probs,
+                advantage,
+                self.ppo,
+                curr_e_clip,
+                task_indices,
+                self.num_tasks,
+            )
 
             if self.has_value_loss:
                 c_loss = common_losses.critic_loss(self.model, value_preds_batch, values, curr_e_clip, return_batch, self.clip_value).squeeze(-1)
@@ -662,9 +781,7 @@ class MTA2CAgent(A2CAgent):
             kls.append(av_kls)
             self.diagnostics.mini_epoch(self, mini_ep)
             if self.normalize_input:
-                for k in range(len(self.model.running_mean_stds)):
-                  self.model.running_mean_stds[k].eval()
-                # self.model.running_mean_std.eval()
+                self.model.running_mean_stds.eval()
 
         update_time_end = time.time()
         play_time = play_time_end - play_time_start
@@ -695,12 +812,76 @@ class MTA2CAgent(A2CAgent):
 
 class PCGradA2CAgent(MTA2CAgent):
     def __init__(self, base_name, params):
+        pcgrad_cfg = params["config"]["pcgrad"]
+        self.manipulate_actor_gradient = pcgrad_cfg.get("manipulate_actor_gradient", False)
+        self.manipulate_critic_gradient = pcgrad_cfg.get("manipulate_critic_gradient", True)
+        self.extra_loss_task = pcgrad_cfg.get("extra_loss_task", False)
+        use_fast_pcgrad = pcgrad_cfg.get("use_fast_pcgrad", True)
+        self._supports_torch_compile = (
+            use_fast_pcgrad
+            and self.manipulate_critic_gradient
+            and not self.manipulate_actor_gradient
+            and not self.extra_loss_task
+        )
         super().__init__(base_name, params)
-        self.manipulate_actor_gradient = params["config"]["pcgrad"].get("manipulate_actor_gradient", False)
-        self.manipulate_critic_gradient = params["config"]["pcgrad"].get("manipulate_critic_gradient", True)
-        self.extra_loss_task = params["config"]["pcgrad"].get("extra_loss_task", False)
+
+        raw_model = getattr(self.model, '_orig_mod', self.model)
+        a2c_net = getattr(raw_model.a2c_network, '_orig_mod', raw_model.a2c_network)
+        self._critic_chain = (
+            extract_critic_chain(a2c_net)
+            if (self._supports_torch_compile and not self.is_rnn)
+            else None
+        )
+        self._use_vmap_critic = self._critic_chain is not None
+        self._vmap_critic_grad_fn = None
+        self._pcgrad_proj_fn = None
+        if self._use_vmap_critic:
+            self._vmap_critic_grad_fn = build_vmap_critic_grad_fn(
+                self._critic_chain,
+                curr_e_clip=self.e_clip,
+                clip_value=self.clip_value,
+                use_compile=self.use_torch_compile,
+            )
+            self._pcgrad_proj_fn = (
+                torch.compile(_project_conflicting_fast)
+                if self.use_torch_compile
+                else _project_conflicting_fast
+            )
+        elif self._supports_torch_compile:
+            params.setdefault('config', {})['torch_compile'] = False
+            self.use_torch_compile = False
+        self._use_fast_proj = use_fast_pcgrad
+        self._last_critic_batch = None
+
+    def compute_loss(self, input_dict):
+        out = super().compute_loss(input_dict)
+        if self._use_vmap_critic:
+            raw_model = getattr(self.model, '_orig_mod', self.model)
+            obs_batch = self._preproc_obs(input_dict['obs'])
+            task_indices = input_dict['task_indices']
+            obs_norm = raw_model.norm_obs(obs_batch, task_indices, task_indices, update=False).detach()
+            self._last_critic_batch = (obs_norm, input_dict['old_values'], input_dict['returns'])
+        return out
 
     def backward(self, a_loss, c_loss, entropy, b_loss, task_indices):
+        if self._use_vmap_critic:
+            actor_loss = torch.mean(a_loss - entropy * self.entropy_coef + b_loss * self.bounds_loss_coef)
+            self.scaler.scale(actor_loss).backward()
+            grad_scale = float(self.scaler.get_scale()) if self.mixed_precision else 1.0
+            obs_norm, old_values, returns = self._last_critic_batch
+            vmap_pcgrad_critic_backward(
+                self._vmap_critic_grad_fn,
+                self._critic_chain,
+                obs_norm,
+                old_values,
+                returns,
+                task_indices,
+                self.num_tasks,
+                proj_fn=self._pcgrad_proj_fn,
+                grad_scale=grad_scale,
+            )
+            return
+
         critic_parameters = []
         other_parameters = []
         for n, p in self.model.named_parameters():
@@ -711,55 +892,116 @@ class PCGradA2CAgent(MTA2CAgent):
 
         if self.manipulate_actor_gradient:
             if self.extra_loss_task:
-                pcgrad_backward(a_loss, [entropy, b_loss], task_indices, other_parameters)
+                pcgrad_backward(a_loss, [entropy, b_loss], task_indices, other_parameters, use_fast_proj=self._use_fast_proj)
             else:
                 pcgrad_backward(a_loss - entropy * self.entropy_coef + b_loss * self.bounds_loss_coef,
-                     [], task_indices, other_parameters)
+                     [], task_indices, other_parameters, use_fast_proj=self._use_fast_proj)
         else:
             torch.mean(a_loss - entropy * self.entropy_coef + b_loss * self.bounds_loss_coef).backward()
                 
         if self.manipulate_critic_gradient:
-            pcgrad_backward(c_loss, [], task_indices, critic_parameters)
+            pcgrad_backward(c_loss, [], task_indices, critic_parameters, use_fast_proj=self._use_fast_proj)
         else:
             torch.mean(c_loss).backward()
 
 
 class CAGradA2CAgent(MTA2CAgent):
     def __init__(self, base_name, params):
+        cagrad_cfg = params["config"]["cagrad"]
+        self.manipulate_actor_gradient = cagrad_cfg.get("manipulate_actor_gradient", True)
+        self.manipulate_critic_gradient = cagrad_cfg.get("manipulate_critic_gradient", True)
+        self.extra_loss_task = cagrad_cfg.get("extra_loss_task", False)
+        self.c = cagrad_cfg.get("c", 0.4)
+        use_fast_cagrad = cagrad_cfg.get("use_fast_cagrad", True)
+        # Fast vmap(grad) critic path needs no retain_graph, so torch.compile stays enabled
+        self._supports_torch_compile = (
+            use_fast_cagrad
+            and self.manipulate_critic_gradient
+            and not self.manipulate_actor_gradient
+            and not self.extra_loss_task
+        )
         super().__init__(base_name, params)
-        self.manipulate_actor_gradient = params["config"]["cagrad"].get("manipulate_actor_gradient", True)
-        self.manipulate_critic_gradient = params["config"]["cagrad"].get("manipulate_critic_gradient", True)
-        self.extra_loss_task = params["config"]["cagrad"].get("extra_loss_task", False)
-        self.c = params["config"]["cagrad"].get("c", 0.4)
+
+        raw_model = getattr(self.model, '_orig_mod', self.model)
+        a2c_net = getattr(raw_model.a2c_network, '_orig_mod', raw_model.a2c_network)
+        self._critic_chain = (
+            extract_critic_chain(a2c_net)
+            if (self._supports_torch_compile and not self.is_rnn)
+            else None
+        )
+        self._use_vmap_critic = self._critic_chain is not None
+        self._vmap_critic_grad_fn = None
+        if self._use_vmap_critic:
+            self._vmap_critic_grad_fn = build_vmap_critic_grad_fn(
+                self._critic_chain,
+                curr_e_clip=self.e_clip,
+                clip_value=self.clip_value,
+                use_compile=self.use_torch_compile,
+            )
+        elif self._supports_torch_compile:
+            # Fallback to retain_graph path if network doesn't expose a separate feedforward critic
+            params.setdefault('config', {})['torch_compile'] = False
+            self.use_torch_compile = False
+
+        self._last_critic_batch = None
         self.num_global_updates = 0
         self.timestamped_folder = f"debug/cagrad/{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}"
         if not os.path.exists(self.timestamped_folder):
             os.makedirs(self.timestamped_folder)
 
+    def compute_loss(self, input_dict):
+        out = super().compute_loss(input_dict)
+        if self._use_vmap_critic:
+            raw_model = getattr(self.model, '_orig_mod', self.model)
+            obs_batch = self._preproc_obs(input_dict['obs'])
+            task_indices = input_dict['task_indices']
+            obs_norm = raw_model.norm_obs(obs_batch, task_indices, task_indices, update=False).detach()
+            self._last_critic_batch = (obs_norm, input_dict['old_values'], input_dict['returns'])
+        return out
+
     def backward(self, a_loss, c_loss, entropy, b_loss, task_indices):
-        critic_parameters = []
-        other_parameters = []
-        for n, p in self.model.named_parameters():
-            if 'critic' in n or 'value' in n:
-                critic_parameters.append(p)
-            else:
-                other_parameters.append(p)
-
-        if self.manipulate_actor_gradient:
-            if self.extra_loss_task:
-                GTG_a, w_cpu_a = cagrad_backward(a_loss, [entropy, b_loss], task_indices, other_parameters, c=self.c)
-            else:
-                GTG_a, w_cpu_a = cagrad_backward(a_loss - entropy * self.entropy_coef + b_loss * self.bounds_loss_coef,
-                     [], task_indices, other_parameters, c=self.c)
-        else:
-            torch.mean(a_loss - entropy * self.entropy_coef + b_loss * self.bounds_loss_coef).backward()
+        if self._use_vmap_critic:
+            # Actor uses standard single backward (no retain_graph); critic uses single-pass vmap(grad)
+            actor_loss = torch.mean(a_loss - entropy * self.entropy_coef + b_loss * self.bounds_loss_coef)
+            self.scaler.scale(actor_loss).backward()
+            grad_scale = float(self.scaler.get_scale()) if self.mixed_precision else 1.0
             GTG_a, w_cpu_a = None, None
-
-        if self.manipulate_critic_gradient:
-            GTG_c, w_cpu_c = cagrad_backward(c_loss, [], task_indices, critic_parameters, c=self.c)
+            obs_norm, old_values, returns = self._last_critic_batch
+            GTG_c, w_cpu_c = vmap_cagrad_critic_backward(
+                self._vmap_critic_grad_fn,
+                self._critic_chain,
+                obs_norm,
+                old_values,
+                returns,
+                task_indices,
+                self.num_tasks,
+                c=self.c,
+                grad_scale=grad_scale,
+            )
         else:
-            torch.mean(c_loss).backward()
-            GTG_c, w_cpu_c = None, None
+            critic_parameters = []
+            other_parameters = []
+            for n, p in self.model.named_parameters():
+                if 'critic' in n or 'value' in n:
+                    critic_parameters.append(p)
+                else:
+                    other_parameters.append(p)
+
+            if self.manipulate_actor_gradient:
+                if self.extra_loss_task:
+                    GTG_a, w_cpu_a = cagrad_backward(a_loss, [entropy, b_loss], task_indices, other_parameters, c=self.c)
+                else:
+                    GTG_a, w_cpu_a = cagrad_backward(a_loss - entropy * self.entropy_coef + b_loss * self.bounds_loss_coef,
+                         [], task_indices, other_parameters, c=self.c)
+            else:
+                torch.mean(a_loss - entropy * self.entropy_coef + b_loss * self.bounds_loss_coef).backward()
+                GTG_a, w_cpu_a = None, None
+
+            if self.manipulate_critic_gradient:
+                GTG_c, w_cpu_c = cagrad_backward(c_loss, [], task_indices, critic_parameters, c=self.c)
+            else:
+                torch.mean(c_loss).backward()
+                GTG_c, w_cpu_c = None, None
 
         if self.num_global_updates % 2000 == 0:
             # save the conflict matrix in debug folder
@@ -798,78 +1040,52 @@ class FAMOA2CAgent(MTA2CAgent):
         self.w_lr = params["config"]["famo"]["w_lr"]
         self.eps = params["config"]["famo"]["epsilon"]
         self.norm_w_grad = params["config"]["famo"]["norm_w_grad"]
+        self.save_debug_plots = params["config"]["famo"].get("save_debug_plots", False)
 
-        self.min_losses = torch.zeros(self.n_tasks).to(self.ppo_device)
-        self.prev_loss = torch.zeros(self.n_tasks).to(self.ppo_device)
+        self.min_losses = torch.zeros(self.n_tasks, device=self.ppo_device)
+        self.prev_loss = torch.zeros(self.n_tasks, device=self.ppo_device)
         self.w = torch.tensor([0.0] * self.n_tasks, device=self.ppo_device, requires_grad=True)
         self.w_opt = torch.optim.Adam([self.w], lr=self.w_lr, weight_decay=self.g)
 
         self.debug_save_folder = f"debug/famo/{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}"
-        if not os.path.exists(self.debug_save_folder):
+        if self.save_debug_plots and not os.path.exists(self.debug_save_folder):
             os.makedirs(self.debug_save_folder)
 
     def set_min_losses(self, losses):
-        self.min_losses = losses
+        self.min_losses = losses.detach()
 
     def get_weighted_loss(self, losses):
+        with torch.no_grad():
+            losses_det = losses.detach()
+            self.delta = (self.prev_loss - self.min_losses + self.eps).log() - \
+                         (losses_det     - self.min_losses + self.eps).log()
+            self.prev_loss = losses_det
+            z = F.softmax(self.w, -1)
 
-        # print(["Losses: "] + [f"{n:.2g}" for n in losses.detach().cpu().numpy().tolist()])
-        # print(["Prev Losses: "] + [f"{n:.2g}" for n in self.prev_loss.detach().cpu().numpy().tolist()])
-
-        self.delta = (self.prev_loss - self.min_losses + self.eps).log() - \
-                     (losses         - self.min_losses + self.eps).log()
-
-        self.prev_loss = losses
-        z = F.softmax(self.w, -1)
         D = losses - self.min_losses + self.eps
         c = (z / D).sum().detach()
         loss = (D.log() * z / c).sum()
-        # print("===================")
-        # print("weights", z.detach().cpu().numpy())
-        # print("logits", self.w.detach().cpu().numpy())
 
-        if self.num_global_updates % 2000 == 0:
-        # save the conflict matrix in debug folder
+        if self.save_debug_plots and self.num_global_updates % 2000 == 0:
             from matplotlib import pyplot as plt
-            # barplot of the weights
-            plt.bar(range(self.n_tasks), z.detach().cpu().numpy())
-            plt.savefig(os.path.join(self.debug_save_folder, f"weights_{self.num_global_updates}.png"))
-            plt.close()
-            # barplot of the logits
-            plt.bar(range(self.n_tasks), self.w.detach().cpu().numpy())
-            plt.savefig(os.path.join(self.debug_save_folder, f"logits_{self.num_global_updates}.png"))
-            plt.close()
-            # barplot of the losses
-            plt.bar(range(self.n_tasks), D.detach().cpu().numpy())
-            plt.savefig(os.path.join(self.debug_save_folder, f"losses_{self.num_global_updates}.png"))
-            plt.close()
-            # barplot of delta
-            plt.bar(range(self.n_tasks), self.delta.detach().cpu().numpy())
-            plt.savefig(os.path.join(self.debug_save_folder, f"delta_{self.num_global_updates}.png"))
-            plt.close()
+            for name, vals in (("weights", z), ("logits", self.w), ("losses", D), ("delta", self.delta)):
+                plt.bar(range(self.n_tasks), vals.detach().cpu().numpy())
+                plt.savefig(os.path.join(self.debug_save_folder, f"{name}_{self.num_global_updates}.png"))
+                plt.close()
         return loss
     
-    def update(self):  #, curr_loss):
-        # self.delta = (self.prev_loss - self.min_losses + self.eps).log() - \
-        #              (curr_loss      - self.min_losses + self.eps).log()
-        
-        with torch.enable_grad():
-            d = torch.autograd.grad(F.softmax(self.w, -1),
-                                    self.w,
-                                    grad_outputs=self.delta.detach())[0]
-        self.w_opt.zero_grad()
-        if self.norm_w_grad:
-            self.w.grad = d / torch.norm(d)
-        else:
-            self.w.grad = d
+    def update(self):
+        with torch.no_grad():
+            z = F.softmax(self.w, -1)
+            d = z * (self.delta - (z * self.delta).sum())
+            if self.norm_w_grad:
+                self.w.grad = d / torch.norm(d).clamp(min=1e-8)
+            else:
+                self.w.grad = d
         self.w_opt.step()
-
-        # print(["Delta: "] + [f"{n:.2g}" for n in self.delta.detach().cpu().numpy().tolist()])
-        # print(["Weights: "] + [f"{n:.2g}" for n in F.softmax(self.w, -1).detach().cpu().numpy().tolist()])
-        # print(["Gradient: "] + [f"{n:.2g}" for n in d.detach().cpu().numpy().tolist()], end="\n\n")
+        self.w_opt.zero_grad(set_to_none=True)
 
         self.num_global_updates += 1
-        # self.prev_loss = curr_loss
 
     def backward(
         self,
@@ -879,21 +1095,17 @@ class FAMOA2CAgent(MTA2CAgent):
         b_loss: torch.Tensor,
         task_indices: torch.Tensor,
     ):
-        tids = torch.unique(task_indices)
-        assert len(tids) == self.n_tasks, "Current batch does not contains all the tasks, it has only {}".format(tids)
-        c_losses = []
-        for tid in tids:
-            mask = task_indices == tid
-            c_losses.append((c_loss[mask].mean()) * 0.5 * self.critic_coef)
-        weighted_c_loss = self.get_weighted_loss(losses=torch.stack(c_losses))
+        # Vectorized per-task critic loss mean via scatter_add_ (zero GPU-CPU syncs)
+        tids_long = task_indices.to(torch.long).view(-1)
+        c_loss_f = c_loss.float().view(-1)
+        counts = torch.zeros(self.n_tasks, dtype=c_loss_f.dtype, device=c_loss_f.device)
+        counts.scatter_add_(0, tids_long, torch.ones_like(c_loss_f))
+        sums = torch.zeros(self.n_tasks, dtype=c_loss_f.dtype, device=c_loss_f.device)
+        sums.scatter_add_(0, tids_long, c_loss_f)
+        c_losses = (sums / counts.clamp(min=1.0)) * (0.5 * self.critic_coef)
+        weighted_c_loss = self.get_weighted_loss(losses=c_losses)
 
-        # Single combined backward. The original code split this into two .backward() calls
-        # (actor, then the FAMO-weighted critic), which fails when the actor and critic share a
-        # trunk (network.separate=False): the first backward frees the shared graph so the second
-        # raises "backward through the graph a second time". Summing the two scalar losses and
-        # backpropagating once is mathematically identical (grad of a sum = sum of grads, which is
-        # exactly what the two accumulating backwards produced) and works for shared OR separate
-        # trunks, so it leaves existing separate=True FAMO runs unchanged.
+        # Single combined backward (supports both separate=True and separate=False trunks).
         actor_loss = (a_loss - entropy * self.entropy_coef + b_loss * self.bounds_loss_coef).mean()
         self.scaler.scale(actor_loss + weighted_c_loss).backward()
 

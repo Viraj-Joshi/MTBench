@@ -11,6 +11,10 @@ from isaacgymenvs.tasks.reward_utils import _gripper_caging_reward, tolerance, h
 from isaacgymenvs.utils.torch_jit_utils import tensor_clamp, to_torch
 
 
+BALL_RADIUS = 0.03  # Matches objGeom in unified_objects/basketball.xml.
+BALL_HOOP_CONTACT_OFFSET = 0.002
+
+
 def create_envs(
         env, num_envs, spacing, num_per_row,
         franka_asset, franka_start_pose, franka_dof_props,
@@ -23,7 +27,6 @@ def create_envs(
     # ---------------------- Load assets ----------------------
     asset_root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "../../../../../assets")
     basketball_asset_file = "assets_v2/unified_objects/basketball.xml"
-    # basketball_asset_file = "assets_v2/unified_objects/block.xml"
     basket_hoop_asset_file = "assets_v2/unified_objects/basket_hoop.xml"
 
     # create envs asset
@@ -31,24 +34,29 @@ def create_envs(
     basketball_asset_options.fix_base_link = False
     basketball_asset_options.disable_gravity = False
     basketball_asset_options.default_dof_drive_mode = gymapi.DOF_MODE_NONE
-    basketball_asset = self.gym.load_asset(self.sim, asset_root, basketball_asset_file, basketball_asset_options )
-    # basketball_asset = self.gym.create_sphere(self.sim, 0.03, basketball_asset_options)
+    basketball_asset = self.gym.load_asset(self.sim, asset_root, basketball_asset_file, basketball_asset_options)
 
     # create envs hoop asset
     basket_hoop_asset_options = gymapi.AssetOptions()
     basket_hoop_asset_options.fix_base_link = True
     basket_hoop_asset = self.gym.load_asset(self.sim, asset_root, basket_hoop_asset_file, basket_hoop_asset_options)
 
-    # define start pose for envs (will be reset later)
-    envs_height = .04
-    envs_start_pose = gymapi.Transform()
-    envs_start_pose.p = gymapi.Vec3(.3, 0, self._table_surface_pos[2]+envs_height/2)
-    envs_start_pose.r = gymapi.Quat(0.0, 0.0, 0.0, 1.0)
+    # Generate contacts close to the rim surface so opposite capsules don't
+    # produce speculative contacts across the opening.
+    for asset in (basketball_asset, basket_hoop_asset):
+        shape_props = self.gym.get_asset_rigid_shape_properties(asset)
+        for shape in shape_props:
+            shape.contact_offset = BALL_HOOP_CONTACT_OFFSET
+        self.gym.set_asset_rigid_shape_properties(asset, shape_props)
 
-    # define start pose for basket hoop (will NOT be reset later)
-    basket_hoop_height = 0
+    # Use the same resting height for actor creation and episode resets.
+    ball_rest_height = self._table_surface_pos[2] + BALL_RADIUS
+    basketball_start_pose = gymapi.Transform()
+    basketball_start_pose.p = gymapi.Vec3(0.05, 0, ball_rest_height)
+
+    # Define a hoop pose separated from the ball before the first reset.
     basket_hoop_start_pose = gymapi.Transform()
-    basket_hoop_start_pose.p = gymapi.Vec3(.3, 0, self._table_surface_pos[2]+basket_hoop_height/2)
+    basket_hoop_start_pose.p = gymapi.Vec3(.3, 0, self._table_surface_pos[2])
     basket_hoop_start_pose.r = gymapi.Quat(0, 0, -0.7068252, 0.7073883)
     
     
@@ -69,8 +77,8 @@ def create_envs(
     
     # ---------------------- Define goals ----------------------
     # envs uses obj and basket_hoop uses goal
-    obj_low =  (0.0, -.1, self._table_surface_pos[2]+envs_height/2)
-    obj_high = (0.1, .1, self._table_surface_pos[2]+envs_height/2)
+    obj_low =  (0.0, -.1, ball_rest_height)
+    obj_high = (0.1, .1, ball_rest_height)
 
     goal_low =  (.25, -.1, self._table_surface_pos[2])
     goal_high = (.30,  .1, self._table_surface_pos[2])
@@ -106,14 +114,7 @@ def create_envs(
             self.gym.begin_aggregate(env_ptr, max_agg_bodies, max_agg_shapes, True)
         
         # Create basketball
-        basketball_actor = self.gym.create_actor(env_ptr, basketball_asset, envs_start_pose, "bsktball", i, -1, 0)
-        # basketball_actor_shape_props = self.gym.get_actor_rigid_shape_properties(env_ptr, basketball_actor)
-        # for basketball_actor_shape_prop in basketball_actor_shape_props:
-        #     basketball_actor_shape_prop.friction = 1.0
-        #     basketball_actor_shape_prop.rolling_friction = 1.0
-        #     basketball_actor_shape_prop.torsion_friction = 1.0
-        
-        # self.gym.set_actor_rigid_shape_properties(env_ptr, basketball_actor, basketball_actor_shape_props)
+        basketball_actor = self.gym.create_actor(env_ptr, basketball_asset, basketball_start_pose, "bsktball", i, -1, 0)
 
         # create hoop
         basket_hoop_actor = self.gym.create_actor(env_ptr, basket_hoop_asset, basket_hoop_start_pose, "basket_hoop", i, -1, 0)
@@ -165,19 +166,31 @@ def compute_observations(env, env_ids):
     ], dim=-1)
 
 
-@torch.jit.script
 def compute_reward(
-        reset_buf: torch.Tensor, progress_buf: torch.Tensor, actions: torch.Tensor, franka_dof_pos: torch.Tensor,
-        franka_lfinger_pos: torch.Tensor, franka_rfinger_pos: torch.Tensor, max_episode_length: float, 
-        init_tcp: torch.Tensor, target_pos: torch.Tensor, obj_pos: torch.Tensor, obj_init_pos: torch.Tensor, specialized_kwargs: Dict[str,torch.Tensor]
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    reset_buf: torch.Tensor,
+    progress_buf: torch.Tensor,
+    actions: torch.Tensor,
+    franka_dof_pos: torch.Tensor,
+    franka_lfinger_pos: torch.Tensor,
+    franka_rfinger_pos: torch.Tensor,
+    max_episode_length: float,
+    init_tcp: torch.Tensor,
+    target_pos: torch.Tensor,
+    object_states: torch.Tensor,
+    obj_init_pos: torch.Tensor,
+    last_rand_vecs: torch.Tensor,
+    rigid_body_states: torch.Tensor,
+    dof_state: torch.Tensor,
+    rb_start_idx: torch.Tensor,
+    dof_start_idx: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    obj_pos = object_states[:, 0:3]
     TARGET_RADIUS = .08
-    scale = specialized_kwargs["scale"]
 
     tcp = (franka_lfinger_pos + franka_rfinger_pos) / 2
 
-    target_to_obj = torch.norm((obj_pos-target_pos)*scale,dim=-1)
-    target_to_obj_init = torch.norm((obj_init_pos - target_pos)*scale,dim=-1)
+    target_to_obj = torch.norm((obj_pos-target_pos),dim=-1)
+    target_to_obj_init = torch.norm((obj_init_pos - target_pos),dim=-1)
 
     in_place = tolerance(
         target_to_obj,

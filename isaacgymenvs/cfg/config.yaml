@@ -60,7 +60,7 @@ headless: False
 # set default task and default training config based on task
 defaults:
   - task: meta-world-v2
-  - train: ${task}PPO
+  - train: meta-world-mt-asymmetric-PPO
   - hydra/job_logging: disabled
 
 # set the directory where the output files get saved
@@ -96,7 +96,7 @@ gradient_steps_per_itr: 1
 batch_size: 256
 minibatch_size: 32678
 
-units: [256, 128, 64] # units in the actor critic network
+units: [512, 512, 512] # critic units in asymmetric PPO (and CAGrad/PCGrad/FAMO)
 critic_hidden_dim: 256
 
 learn_task_embedding: False

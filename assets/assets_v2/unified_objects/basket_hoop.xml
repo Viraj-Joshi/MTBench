@@ -43,16 +43,17 @@
             <geom pos="0 0 0.005" size="0.013 0.005" type="cylinder"/> <!-- cylinder at bottom of pole -->
 
             <body name="hooplink" pos="0 -0.083 0.25">
-                    <geom pos="0 .06  0" size="0.01 0.014 0.004" type="box" />
+                    <geom pos="0 .067 0" size="0.01 0.014 0.004" type="box" />
 
-                    <geom euler="1.571 0.785 0" pos="0.031 0.032 -0.001" size="0.01 0.016" type="capsule" />
-                    <geom euler="0 1.57 0" pos="0 0.045 -0.001" size="0.01 0.016" type="capsule" />
-                    <geom  euler="1.57 0 0" pos="0.044 0 -0.001" size="0.01 0.016" type="capsule" />
-                    <geom  euler="1.57 0 0" pos="-0.044 0 -0.001" size="0.01 0.016" type="capsule" />
-                    <geom  euler="0 1.57 0" pos="0 -0.045 -0.001" size="0.01 0.016" type="capsule" />
-                    <geom  euler="1.57 -0.785  0" pos="-0.031 0.032 -0.001" size="0.01 0.016" type="capsule" />
-                    <geom  euler="1.57 0.785 0" pos="-0.031 -0.032 -0.001" size="0.01 0.016" type="capsule" />
-                    <geom  euler="1.57 -0.785 0" pos="0.031 -0.032 -0.001" size="0.01 0.016" type="capsule" />
+                    <!-- The wider rim clears the 30 mm sphere with PhysX contact margins. -->
+                    <geom euler="1.571 0.785 0" pos="0.0397 0.0410 -0.001" size="0.01 0.021" type="capsule" />
+                    <geom euler="0 1.57 0" pos="0.0000 0.0576 -0.001" size="0.01 0.021" type="capsule" />
+                    <geom  euler="1.57 0 0" pos="0.0563 0.0000 -0.001" size="0.01 0.021" type="capsule" />
+                    <geom  euler="1.57 0 0" pos="-0.0563 0.0000 -0.001" size="0.01 0.021" type="capsule" />
+                    <geom  euler="0 1.57 0" pos="0.0000 -0.0576 -0.001" size="0.01 0.021" type="capsule" />
+                    <geom  euler="1.57 -0.785  0" pos="-0.0397 0.0410 -0.001" size="0.01 0.021" type="capsule" />
+                    <geom  euler="1.57 0.785 0" pos="-0.0397 -0.0410 -0.001" size="0.01 0.021" type="capsule" />
+                    <geom  euler="1.57 -0.785 0" pos="0.0397 -0.0410 -0.001" size="0.01 0.021" type="capsule" />
                     <site name="goal" size="0.01" rgba="1 0 0 1"/>
             </body>
         </body>

@@ -6,9 +6,14 @@ import numpy as np
 from gym import spaces
 
 from isaacgym import gymutil, gymtorch, gymapi
-from isaacgymenvs.utils.torch_jit_utils import to_torch
-from isaacgymenvs.tasks.reward_utils import _gripper_caging_reward, tolerance, hamacher_product
-from isaacgymenvs.utils.torch_jit_utils import tensor_clamp, to_torch
+from isaacgymenvs.tasks.reward_utils import tolerance
+from isaacgymenvs.utils.torch_jit_utils import quat_apply, quat_rotate_inverse, tensor_clamp, to_torch
+
+
+LID_REST_HEIGHT = 0.016  # The bottom rim rests this far below the lid frame.
+HANDLE_HEIGHT = 0.082  # Center of the horizontal capsule above the lid frame.
+HANDLE_SITE_HEIGHT = 0.090
+PINCH_HALF_WIDTH = 0.012  # The 8 mm bar radius plus clearance for fingertip centers.
 
 
 def create_envs(
@@ -140,22 +145,18 @@ def create_envs(
 def compute_observations(env, env_ids):
     self = env
     
-    lid_base_rigid_body_idx = \
-        self.franka_rigid_body_start_idx[env_ids] + self.num_franka_rigid_bodies + 1
-    lid_base_rigid_body_states = self.rigid_body_states[lid_base_rigid_body_idx].view(-1, 13)
-
     # lid gripping site
     obj_rigid_body_idx = \
         self.franka_rigid_body_start_idx[env_ids] + self.num_franka_rigid_bodies + 2
     obj_rigid_body_states = self.rigid_body_states[obj_rigid_body_idx].view(-1, 13)
-    obj_pos = obj_rigid_body_states[:, 0:3] - to_torch([0,0,.01],device=self.device)
     obj_rot = obj_rigid_body_states[:, 3:7]
+    site_pos = obj_rigid_body_states[:, :3]
+    handle_offset = site_pos.new_tensor((0.0, 0.0, HANDLE_HEIGHT - HANDLE_SITE_HEIGHT))
+    obj_pos = site_pos + quat_apply(obj_rot, handle_offset.expand_as(site_pos))
 
     multi_env_ids_int32 = (self.franka_actor_idx[env_ids]+2).flatten().to(dtype=torch.int32)
     box_base_pos = self.root_state_tensor[multi_env_ids_int32,:3]
     box_base_quat = self.root_state_tensor[multi_env_ids_int32,3:7]
-
-    self.specialized_kwargs['box_close']['lid_base_pos'] = lid_base_rigid_body_states[:, 0:3]
 
     return torch.cat([
         obj_pos,
@@ -164,65 +165,76 @@ def compute_observations(env, env_ids):
         box_base_quat
     ], dim=-1)
 
-@torch.jit.script
-def _reward_quat(obj_rot: torch.Tensor) -> torch.Tensor:
-    # Ideal upright lid has quat [0, 0, 0, 1]
-    # Rather than deal with an angle between quaternions, just approximate:
-    error = obj_rot.clone()
-    error[:,-1] += -1
-    error = torch.norm(error,dim=-1)
-    return torch.maximum(1.0 - error / 0.2, torch.zeros_like(error))
+def _handle_pinch_score(handle, rotation, left_finger, right_finger):
+    left = quat_rotate_inverse(rotation, left_finger - handle)
+    right = quat_rotate_inverse(rotation, right_finger - handle)
+    low = torch.minimum(left[:, 0], right[:, 0])
+    high = torch.maximum(left[:, 0], right[:, 0])
+    x_error = ((low + PINCH_HALF_WIDTH).square() + (high - PINCH_HALF_WIDTH).square()) / 0.014**2
+    z_error = (left[:, 2].square() + right[:, 2].square()) / 0.015**2
+    # Any point along the central portion of the bar is valid.
+    y_error = ((left[:, 1].abs() - 0.035).clamp_min(0).square()
+               + (right[:, 1].abs() - 0.035).clamp_min(0).square()) / 0.02**2
+    return torch.exp(-0.5 * (x_error + y_error + z_error))
 
-@torch.jit.script
+
+def _carry_and_place_score(lid_base, goal, initial_xy, rest_z):
+    xy_error = torch.linalg.vector_norm(lid_base[:, :2] - goal[:, :2], dim=-1)
+    initial_xy_error = torch.linalg.vector_norm(initial_xy - goal[:, :2], dim=-1).clamp_min(0.05)
+    forward_progress = (1.0 - xy_error / initial_xy_error).clamp(0.0, 1.0)
+
+    # Transport the lid at least as high as the seated lid, clearing the rim.
+    clearance = (goal[:, 2] - rest_z).clamp_min(0.01)
+    lifted = ((lid_base[:, 2] - rest_z) / clearance).clamp(0.0, 1.0)
+    carry = forward_progress * lifted
+
+    # Lowering only improves reward once the lid is nearly aligned with the box.
+    aligned = ((0.07 - xy_error) / 0.04).clamp(0.0, 1.0)
+    height_match = torch.exp(-((lid_base[:, 2] - goal[:, 2]) / 0.025).square())
+    return 4.0 * carry + 2.0 * aligned * height_match
+
+
 def compute_reward(
-    reset_buf: torch.Tensor, progress_buf: torch.Tensor, actions: torch.Tensor, franka_dof_pos: torch.Tensor,
-    franka_lfinger_pos: torch.Tensor, franka_rfinger_pos: torch.Tensor, max_episode_length: float,
-    tcp_init: torch.Tensor, target_pos: torch.Tensor, lid: torch.Tensor, obj_init_pos: torch.Tensor, specialized_kwargs: Dict[str,torch.Tensor]
+    reset_buf: torch.Tensor,
+    progress_buf: torch.Tensor,
+    actions: torch.Tensor,
+    franka_dof_pos: torch.Tensor,
+    franka_lfinger_pos: torch.Tensor,
+    franka_rfinger_pos: torch.Tensor,
+    max_episode_length: float,
+    tcp_init: torch.Tensor,
+    target_pos: torch.Tensor,
+    object_states: torch.Tensor,
+    obj_init_pos: torch.Tensor,
+    last_rand_vecs: torch.Tensor,
+    rigid_body_states: torch.Tensor,
+    dof_state: torch.Tensor,
+    rb_start_idx: torch.Tensor,
+    dof_start_idx: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-
-    lid_base_pos = specialized_kwargs["lid_base_pos"]
+    handle = object_states[:, :3]
+    rotation = object_states[:, 3:7]
+    lid_base_pos = rigid_body_states[rb_start_idx + 17, :3]
 
     tcp = (franka_lfinger_pos + franka_rfinger_pos) / 2
-    tcp_to_lid = torch.norm(tcp - lid, dim=-1)
-
-    # Cage the lid's handle between the gripper fingers.
-    object_grasped = _gripper_caging_reward(
-        lid,
-        franka_lfinger_pos,
-        franka_rfinger_pos,
-        tcp,
-        tcp_init,
-        actions,
-        obj_init_pos,
-        object_reach_radius=0.01,
-        obj_radius=0.02,
-        pad_success_thresh=0.05,
-        xz_thresh=0.005,
-        medium_density=True,
-    )
-
-    # Place lid_base (the lid's base frame, which actually seats on the box)
-    # onto target_pos.
-    lid_base_to_target = torch.norm(lid_base_pos - target_pos, dim=-1)
-    in_place_margin = torch.norm(obj_init_pos - target_pos, dim=-1)
-    in_place = tolerance(
-        lid_base_to_target,
-        bounds=(0.0, 0.02),
-        margin=in_place_margin,
+    tcp_to_handle = torch.linalg.vector_norm(tcp - handle, dim=-1)
+    reach = tolerance(
+        tcp_to_handle,
+        bounds=(0.0, 0.015),
+        margin=torch.linalg.vector_norm(tcp_init - obj_init_pos, dim=-1).clamp_min(0.05),
         sigmoid="long_tail",
     )
+    pinch = _handle_pinch_score(handle, rotation, franka_lfinger_pos, franka_rfinger_pos)
+    close_effort = (-actions[:, -1]).clamp(0.0, 1.0)
 
-    # Gripper openness: 1 ≈ fully open, 0 ≈ fully closed.
-    finger1_dof = franka_dof_pos[:, -2]
-    finger2_dof = -franka_dof_pos[:, -1]
-    tcp_opened = (finger1_dof - finger2_dof) / .08
+    rest_z = obj_init_pos[:, 2] - HANDLE_HEIGHT
+    lid_error = lid_base_pos - target_pos
+    lid_base_to_target = torch.linalg.vector_norm(lid_error, dim=-1)
+    carry_and_place = _carry_and_place_score(lid_base_pos, target_pos, obj_init_pos[:, :2], rest_z)
+    lift = ((lid_base_pos[:, 2] - rest_z) / 0.06).clamp(0.0, 1.0)
 
-    in_place_and_grasped = hamacher_product(object_grasped, in_place)
-    rewards = in_place_and_grasped
-
-    # Big bonus only when the handle is caged AND the lid is off the table.
-    lifted_mask = (tcp_to_lid < 0.02) & (tcp_opened > 0) & ((lid[:, 2] - 0.01) > obj_init_pos[:, 2])
-    rewards = torch.where(lifted_mask, rewards + 1.0 + 5.0 * in_place, rewards) * 0.01
+    rewards = (reach + 2.0 * pinch * close_effort + 0.75 * lift * reach
+               + carry_and_place) * 0.01
 
     success = lid_base_to_target < 0.05
     rewards = torch.where(success, 10, rewards)
@@ -247,7 +259,8 @@ def reset_env(env, tid, env_ids, random_reset_space):
     elif not self.fixed:
         self.last_rand_vecs[env_ids] = last_rand_vecs
 
-    self.obj_init_pos[env_ids] =  self.last_rand_vecs[env_ids,:3] + to_torch([0,0,.106],device=self.device) # should be .09 but for some reason it is .106
+    self.obj_init_pos[env_ids] = self.last_rand_vecs[env_ids, :3]
+    self.obj_init_pos[env_ids, 2] += LID_REST_HEIGHT + HANDLE_HEIGHT
     self.target_pos[env_ids] = self.last_rand_vecs[env_ids,3:]
 
     # reset franka

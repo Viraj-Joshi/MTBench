@@ -72,8 +72,9 @@ def create_envs(
 
     # ---------------------- Define goals ----------------------    
     # obj is used by door
-    obj_low =  (.35, -.1, self._table_surface_pos[2]+door_height/2)
-    obj_high = (.45, 0.0, self._table_surface_pos[2]+door_height/2)
+    # Farama's cabinet can overhang the back edge of the tabletop.
+    obj_low =  (0.25, -.1, self._table_surface_pos[2]+door_height/2)
+    obj_high = (0.35, 0.0, self._table_surface_pos[2]+door_height/2)
     goal_low = (0, 0, 0)
     goal_high = (0, 0, 0)
     
@@ -145,12 +146,6 @@ def compute_observations(env, env_ids):
     door_pos = door_rigid_body_states[:, 0:3]
     door_rot = door_rigid_body_states[:, 3:7]
 
-    # door dof pos idx is right after last franka dof
-    door_dof_pos_idx = self.franka_dof_start_idx[env_ids] + self.num_franka_dofs
-    door_dof_pos = self.dof_state[door_dof_pos_idx, 0]
-
-    self.specialized_kwargs['door_close']['door_dof_pos'] = door_dof_pos
-  
     return torch.cat([
         door_pos,
         door_rot,
@@ -160,13 +155,25 @@ def compute_observations(env, env_ids):
     ], dim=-1)
 
 
-@torch.jit.script
 def compute_reward(
-    reset_buf, progress_buf, actions, franka_dof_pos, franka_lfinger_pos, franka_rfinger_pos, max_episode_length,
-    tcp_init, target_pos, door_pos, obj_init_pos, specialized_kwargs
-):
-     # type: (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, float, Tensor, Tensor, Tensor, Tensor, Dict[str,Tensor]) -> Tuple[Tensor, Tensor, Tensor]
-    door_dof_pos = specialized_kwargs["door_dof_pos"]
+    reset_buf: torch.Tensor,
+    progress_buf: torch.Tensor,
+    actions: torch.Tensor,
+    franka_dof_pos: torch.Tensor,
+    franka_lfinger_pos: torch.Tensor,
+    franka_rfinger_pos: torch.Tensor,
+    max_episode_length: float,
+    tcp_init: torch.Tensor,
+    target_pos: torch.Tensor,
+    object_states: torch.Tensor,
+    obj_init_pos: torch.Tensor,
+    last_rand_vecs: torch.Tensor,
+    rigid_body_states: torch.Tensor,
+    dof_state: torch.Tensor,
+    rb_start_idx: torch.Tensor,
+    dof_start_idx: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    door_pos = object_states[:, 0:3]
 
     _TARGET_RADIUS = .05
     tcp = (franka_lfinger_pos + franka_rfinger_pos)/2

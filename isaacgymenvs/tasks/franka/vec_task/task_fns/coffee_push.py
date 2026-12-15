@@ -5,6 +5,9 @@ import torch
 import numpy as np
 from gym import spaces
 
+from .coffee_reset import COFFEE_ROTATION, MACHINE_MUG_OFFSET, MUG_CENTER_HEIGHT
+from .reset_sampling import sample_separated_reset
+
 from isaacgym import gymutil, gymtorch, gymapi
 from isaacgymenvs.utils.torch_jit_utils import to_torch
 from isaacgymenvs.tasks.reward_utils import _gripper_caging_reward, tolerance, hamacher_product
@@ -57,12 +60,11 @@ def create_envs(
     coffee_machine_height = 0
     coffee_machine_button_start_pose = gymapi.Transform()
     coffee_machine_button_start_pose.p = gymapi.Vec3(.22,-.3,self._table_surface_pos[2]+coffee_machine_height/2)
-    coffee_machine_button_start_pose.r = gymapi.Quat( 0, 0, -0.7068252, 0.7073883)
+    coffee_machine_button_start_pose.r = gymapi.Quat(*COFFEE_ROTATION)
     
     # define start pose for mug (will be reset)
-    mug_height = 0
     mug_start_pose = gymapi.Transform()
-    mug_start_pose.p = gymapi.Vec3(.1,-.3,self._table_surface_pos[2]+mug_height/2)
+    mug_start_pose.p = gymapi.Vec3(.1,-.3,self._table_surface_pos[2] + MUG_CENTER_HEIGHT)
     mug_start_pose.r = gymapi.Quat( 0, 0, 0, 1)
 
 
@@ -85,10 +87,12 @@ def create_envs(
 
     # ---------------------- Define goals ----------------------    
     # obj for mug placement and goal is target pos 
-    obj_low =  (-.05, -.1, self._table_surface_pos[2] + mug_height/2)
-    obj_high = ( .05,  .1, self._table_surface_pos[2] + mug_height/2)
-    goal_low =  (.12, -0.05, self._table_surface_pos[2] + mug_height/2) # changed .10 -> .12
-    goal_high = (.15,  0.05, self._table_surface_pos[2] + mug_height/2)
+    # Match Farama in the aligned table frame. The local mug origin is at its center.
+    mug_center_z = self._table_surface_pos[2] + MUG_CENTER_HEIGHT
+    obj_low = (-0.05, -0.10, mug_center_z - 0.001)
+    obj_high = (0.05, 0.10, mug_center_z + 0.001)
+    goal_low = (0.10, -0.05, mug_center_z - 0.001)
+    goal_high = (0.15, 0.05, mug_center_z + 0.001)
 
     goal_space = spaces.Box(np.array(goal_low),np.array(goal_high))
     random_reset_space = spaces.Box(
@@ -167,18 +171,34 @@ def compute_observations(env, env_ids):
     ], dim=-1)
 
 
-@torch.jit.script
 def compute_reward(
-    reset_buf: torch.Tensor, progress_buf: torch.Tensor, actions: torch.Tensor, franka_dof_pos: torch.Tensor,
-    franka_lfinger_pos: torch.Tensor, franka_rfinger_pos: torch.Tensor, max_episode_length: float, 
-    tcp_init: torch.Tensor, target_pos: torch.Tensor, obj_pos: torch.Tensor, obj_init_pos: torch.Tensor, specialized_kwargs: Dict[str,torch.Tensor]
+    reset_buf: torch.Tensor,
+    progress_buf: torch.Tensor,
+    actions: torch.Tensor,
+    franka_dof_pos: torch.Tensor,
+    franka_lfinger_pos: torch.Tensor,
+    franka_rfinger_pos: torch.Tensor,
+    max_episode_length: float,
+    tcp_init: torch.Tensor,
+    target_pos: torch.Tensor,
+    object_states: torch.Tensor,
+    obj_init_pos: torch.Tensor,
+    last_rand_vecs: torch.Tensor,
+    rigid_body_states: torch.Tensor,
+    dof_state: torch.Tensor,
+    rb_start_idx: torch.Tensor,
+    dof_start_idx: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    scale = specialized_kwargs["scale"]
-
+    obj_pos = object_states[:, 0:3]
     tcp = (franka_lfinger_pos + franka_rfinger_pos) / 2
-    
-    target_to_obj = torch.norm((obj_pos - target_pos) * scale, dim=-1)
-    target_to_obj_init = torch.norm((obj_init_pos - target_pos) * scale, dim=-1)
+
+    diff_curr = obj_pos - target_pos
+    diff_curr[:, 0:2] *= 2.0
+    target_to_obj = torch.norm(diff_curr, dim=-1)
+
+    diff_init = obj_init_pos - target_pos
+    diff_init[:, 0:2] *= 2.0
+    target_to_obj_init = torch.norm(diff_init, dim=-1)
 
     in_place = tolerance(
         target_to_obj,
@@ -222,16 +242,7 @@ def compute_reward(
 def reset_env(env,tid, env_ids, random_reset_space):
     self = env
 
-    last_rand_vecs = to_torch(np.random.uniform(
-        random_reset_space.low,
-        random_reset_space.high,
-        size=(len(env_ids), random_reset_space.low.size),
-    ).astype(np.float64), device=self.device)
-
-    if torch.all(self.last_rand_vecs[env_ids]==0) and self.fixed:
-        self.last_rand_vecs[env_ids] = last_rand_vecs
-    elif not self.fixed:
-        self.last_rand_vecs[env_ids] = last_rand_vecs
+    sample_separated_reset(self, env_ids, random_reset_space)
 
     # get obj init pos (for mug)
     self.obj_init_pos[env_ids] = self.last_rand_vecs[env_ids,:3]
@@ -264,11 +275,14 @@ def reset_env(env,tid, env_ids, random_reset_space):
     # reset object pose
     mug_multi_env_ids_int32 = (self.franka_actor_idx[env_ids]+2).flatten().to(dtype=torch.int32)
     self.root_state_tensor[mug_multi_env_ids_int32,:3] = self.obj_init_pos[env_ids]
-    self.root_state_tensor[mug_multi_env_ids_int32,3:7] = to_torch([0, 0, 0.7071068, 0.7071068], device=self.device)
+    self.root_state_tensor[mug_multi_env_ids_int32,3:7] = to_torch(COFFEE_ROTATION, device=self.device)
     self.root_state_tensor[mug_multi_env_ids_int32,7:13] = to_torch([0,0,0,0,0,0],device=self.device)
 
     coffee_machine_multi_env_ids_int32 = (self.franka_actor_idx[env_ids]+1).flatten().to(dtype=torch.int32)
-    self.root_state_tensor[coffee_machine_multi_env_ids_int32,:3] =  self.obj_init_pos[env_ids] + to_torch([.3,0,0],device=self.device)
+    # Push places the machine past the mug's goal at the machine base height.
+    self.root_state_tensor[coffee_machine_multi_env_ids_int32,:3] = (
+        self.target_pos[env_ids] + to_torch([MACHINE_MUG_OFFSET, 0.0, -MUG_CENTER_HEIGHT], device=self.device)
+    )
 
     actor_multi_env_ids_int32 = torch.cat((coffee_machine_multi_env_ids_int32,mug_multi_env_ids_int32),dim=-1)
     

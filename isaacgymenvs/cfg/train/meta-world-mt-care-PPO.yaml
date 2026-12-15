@@ -1,0 +1,40 @@
+defaults:
+  - meta-world-mt-base-PPO
+  - _self_
+
+params:
+  network:
+    name: care_a2c
+    care:
+      units: [400, 400, 400]
+      activation: relu
+      d2rl: False
+      initializer:
+        name: xavier_uniform
+    encoder:
+      num_experts: 6
+      D: 50
+      num_layers: 2
+      activation: relu
+      agg_activation: ['Linear', 'Tanh']
+      temperature: 1.0
+      multi_head: False
+      initializer:
+        name: xavier_uniform
+    context_encoder:
+      units: [50, 50]
+      activation: relu
+      bias: True
+      d2rl: False
+      path_to_load_from: isaacgymenvs/metadata/task_embedding/roberta_small/metaworld-mt50.json
+      initializer:
+        name: xavier_uniform
+    attention:
+      units: [50, 50]
+      activation: relu
+      d2rl: False
+      initializer:
+        name: xavier_uniform
+
+  config:
+    name: ${resolve_default:mt_care_MHPPO,${....experiment}}

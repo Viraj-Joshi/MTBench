@@ -141,19 +141,6 @@ def compute_observations(env, env_ids):
     obj_pos = lever_start_rigid_body_states[:, 0:3]
     obj_quat = lever_start_rigid_body_states[:, 3:7]
 
-    lever_dof_idx = self.franka_dof_start_idx[env_ids] + self.num_franka_dofs
-    lever_dof_pos = self.dof_state[lever_dof_idx, 0].unsqueeze(-1)
-
-    sk = self.specialized_kwargs['lever_pull']
-    sk['lever_dof_pos'] = lever_dof_pos
-
-    # Re-capture init pos for envs that just reset (progress_buf == 0)
-    just_reset = self.progress_buf[env_ids] == 0
-    reset_env_ids = env_ids[just_reset]
-    if len(reset_env_ids) > 0:
-        sk['lever_pos_init'][reset_env_ids] = obj_pos[just_reset].clone()
-    sk['env_ids'] = env_ids
-
     return torch.cat([
         obj_pos,
         obj_quat,
@@ -163,23 +150,43 @@ def compute_observations(env, env_ids):
     ], dim=-1)
 
 
-@torch.jit.script
 def compute_reward(
-    reset_buf: torch.Tensor, progress_buf: torch.Tensor, actions: torch.Tensor, franka_dof_pos: torch.Tensor,
-    franka_lfinger_pos: torch.Tensor, franka_rfinger_pos: torch.Tensor, max_episode_length: float, 
-    tcp_init: torch.Tensor, target_pos: torch.Tensor, lever: torch.Tensor, obj_init_pos: torch.Tensor, specialized_kwargs: Dict[str,torch.Tensor]
+    reset_buf: torch.Tensor,
+    progress_buf: torch.Tensor,
+    actions: torch.Tensor,
+    franka_dof_pos: torch.Tensor,
+    franka_lfinger_pos: torch.Tensor,
+    franka_rfinger_pos: torch.Tensor,
+    max_episode_length: float,
+    tcp_init: torch.Tensor,
+    target_pos: torch.Tensor,
+    object_states: torch.Tensor,
+    obj_init_pos: torch.Tensor,
+    last_rand_vecs: torch.Tensor,
+    rigid_body_states: torch.Tensor,
+    dof_state: torch.Tensor,
+    rb_start_idx: torch.Tensor,
+    dof_start_idx: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    
-    offset = specialized_kwargs['offset']
-    scale = specialized_kwargs['scale']
-    env_ids = specialized_kwargs['env_ids']
-    lever_pos_init = specialized_kwargs['lever_pos_init'][env_ids]
-    lever_dof_pos = specialized_kwargs['lever_dof_pos']
+    lever = object_states[:, 0:3]
+    lever_dof_pos = dof_state[dof_start_idx + 9, 0].unsqueeze(-1)
+
+    lever_pos_init = obj_init_pos.clone()
+    lever_pos_init[:, 0] -= 0.20
+    lever_pos_init[:, 1] -= 0.12
+    lever_pos_init[:, 2] += 0.25
 
     gripper = (franka_lfinger_pos + franka_rfinger_pos) / 2
-    
-    shoulder_to_lever = torch.norm((gripper + offset - lever) * scale,dim=-1)
-    shoulder_to_lever_init = torch.norm((tcp_init + offset - lever_pos_init) * scale,dim=-1)
+
+    diff_curr = gripper - lever
+    diff_curr[:, 2] += 0.07
+    diff_curr[:, 1:3] *= 4.0
+    shoulder_to_lever = torch.norm(diff_curr, dim=-1)
+
+    diff_init = tcp_init - lever_pos_init
+    diff_init[:, 2] += 0.07
+    diff_init[:, 1:3] *= 4.0
+    shoulder_to_lever_init = torch.norm(diff_init, dim=-1)
 
     ready_to_lift = tolerance(
         shoulder_to_lever,

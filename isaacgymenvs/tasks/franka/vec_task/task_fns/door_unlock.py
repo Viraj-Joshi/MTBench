@@ -46,8 +46,8 @@ def create_envs(
         door_dof_upper_limits.append(door_dof_props['upper'][i])
         # door_dof_props['damping'][i] = 10.0
     
-    self.door_dof_lower_limits = to_torch(door_dof_lower_limits, device=self.device)
-    self.door_dof_upper_limits = to_torch(door_dof_upper_limits, device=self.device)
+    self.door_lock_dof_lower_limits = to_torch(door_dof_lower_limits, device=self.device)
+    self.door_lock_dof_upper_limits = to_torch(door_dof_upper_limits, device=self.device)
 
     # Define start pose for door (going to be reset anyway)
     door_height = .3
@@ -154,18 +154,30 @@ def compute_observations(env, env_ids):
     ], dim=-1)
 
 
-@torch.jit.script
 def compute_reward(
-    reset_buf, progress_buf, actions, franka_dof_pos, franka_lfinger_pos, franka_rfinger_pos, max_episode_length,
-    tcp_init, target_pos, lock, obj_init_pos, specialized_kwargs
-):
-     # type: (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, float, Tensor, Tensor, Tensor, Tensor, Dict[str,Tensor]) -> Tuple[Tensor, Tensor, Tensor]
+    reset_buf: torch.Tensor,
+    progress_buf: torch.Tensor,
+    actions: torch.Tensor,
+    franka_dof_pos: torch.Tensor,
+    franka_lfinger_pos: torch.Tensor,
+    franka_rfinger_pos: torch.Tensor,
+    max_episode_length: float,
+    tcp_init: torch.Tensor,
+    target_pos: torch.Tensor,
+    object_states: torch.Tensor,
+    obj_init_pos: torch.Tensor,
+    last_rand_vecs: torch.Tensor,
+    rigid_body_states: torch.Tensor,
+    dof_state: torch.Tensor,
+    rb_start_idx: torch.Tensor,
+    dof_start_idx: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    lock = object_states[:, 0:3]
     LOCK_LENGTH = .1
-    scale = specialized_kwargs["scale"]
 
     gripper = (franka_lfinger_pos + franka_rfinger_pos) / 2
-    shoulder_to_lock = torch.norm((gripper - lock) * scale, dim=-1) # removed offset
-    shoulder_to_lock_init = torch.norm((tcp_init - obj_init_pos) * scale, dim=-1)
+    shoulder_to_lock = torch.norm((gripper - lock) , dim=-1) # removed offset
+    shoulder_to_lock_init = torch.norm((tcp_init - obj_init_pos) , dim=-1)
 
     # This `ready_to_push` reward should be a *hint* for the agent, not an
     # end in itself. Make sure to devalue it compared to the value of
@@ -246,7 +258,7 @@ def reset_env(env,tid, env_ids, random_reset_space):
     door_dof_idxs_long = (self.franka_dof_start_idx[env_ids]+self.num_franka_dofs).flatten().to(dtype=torch.long)
 
     all_pos = torch.zeros_like(self.dof_state)
-    all_pos[...,0][door_dof_idxs_long] = self.door_dof_upper_limits
+    all_pos[...,0][door_dof_idxs_long] = self.door_lock_dof_upper_limits
     all_pos[...,1][door_dof_idxs_long] = 0.0
 
     self.dof_state[...,0].flatten().index_copy_(0,door_dof_idxs_long.flatten(),all_pos[...,0][door_dof_idxs_long].flatten())

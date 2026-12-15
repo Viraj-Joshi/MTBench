@@ -1,14 +1,32 @@
 import os
-from typing import Dict, Tuple
+from typing import Tuple
 
-import torch
 import numpy as np
+import torch
 from gym import spaces
+from isaacgym import gymapi
 
-from isaacgym import gymutil, gymtorch, gymapi
-from isaacgymenvs.utils.torch_jit_utils import to_torch
-from isaacgymenvs.tasks.reward_utils import _gripper_caging_reward, tolerance, hamacher_product
-from isaacgymenvs.utils.torch_jit_utils import tensor_clamp, to_torch
+from isaacgymenvs.tasks.reward_utils import tolerance
+from isaacgymenvs.utils.torch_jit_utils import quat_apply, quat_rotate_inverse, tensor_clamp, to_torch
+
+
+# Keep Meta-World's socket placement, local plug offset, and opening direction.
+PLUG_OFFSET = (0.044, 0.0, 0.131)
+SOCKET_AXIS = (1.0, 0.0, 0.0)
+SOCKET_LOW = (0.0, 0.15, -0.001)
+SOCKET_HIGH = (0.20, 0.25, 0.001)
+GRIP_OFFSET = (0.032, 0.0, 0.0)  # Plug frame, centered on the exposed handle.
+# Upstream's target is 15 cm from the plug root, 11 cm from its measured tip.
+OUTWARD_TRAVEL = 0.11
+PRONG_CENTER = (-0.035, 0.0, 0.0)
+PRONG_HALF_SIZE = (0.029, 0.015, 0.020)
+SOCKET_FACE_X = 0.025
+EXIT_CLEARANCE = 0.003
+SEATED_DEPTH = (
+    SOCKET_FACE_X + EXIT_CLEARANCE - (PLUG_OFFSET[0] + PRONG_CENTER[0] - PRONG_HALF_SIZE[0])
+)
+SUCCESS_RADIUS = 0.07
+SOCKET_ROTATION = (0.0, 0.0, -0.7071067811865476, 0.7071067811865476)
 
 
 def create_envs(
@@ -39,19 +57,18 @@ def create_envs(
     plug_wall_asset_options.disable_gravity = False
     plug_wall_asset = self.gym.load_asset(self.sim, asset_root, plug_wall_asset_file, plug_wall_asset_options )
 
-    # Define start pose for plug (going to be reset anyway)
-    plug_height = 0
-    plug_start_pose = gymapi.Transform()
-    plug_start_pose.p = gymapi.Vec3(.22,-.3,self._table_surface_pos[2]+plug_height/2)
-    plug_start_pose.r = gymapi.Quat( 0, 0, 0, 1)
-
-    # define start pose for plug_wall (will NOT be reset later)
-    plug_wall_height = 0
+    # Use a valid seated pose during actor creation as well as episode resets.
+    table_origin = np.array((0.0, 0.0, self._table_surface_pos[2]))
+    low = table_origin + np.array(SOCKET_LOW)
+    high = table_origin + np.array(SOCKET_HIGH)
+    socket_origin = (low + high) / 2
     plug_wall_start_pose = gymapi.Transform()
-    plug_wall_start_pose.p = gymapi.Vec3(.3, 0, self._table_surface_pos[2]+plug_wall_height/2)
-    plug_wall_start_pose.r = gymapi.Quat(0, 0.0, 0.0, 1.0)
-    
-    
+    plug_wall_start_pose.p = gymapi.Vec3(*socket_origin)
+    plug_wall_start_pose.r = gymapi.Quat(*SOCKET_ROTATION)
+    plug_start_pose = gymapi.Transform()
+    plug_start_pose.p = plug_wall_start_pose.p + plug_wall_start_pose.r.rotate(gymapi.Vec3(*PLUG_OFFSET))
+    plug_start_pose.r = plug_wall_start_pose.r
+
     # ---------------------- Compute aggregate size ----------------------
     num_franka_bodies = self.gym.get_asset_rigid_body_count(franka_asset)
     num_franka_shapes = self.gym.get_asset_rigid_shape_count(franka_asset)
@@ -67,20 +84,12 @@ def create_envs(
     print("num object dofs: ", num_object_dofs)
     
     # ---------------------- Define goals ----------------------
-    # plug wall uses obj and plug is offset from wall
-    obj_low =  (.2, .15, self._table_surface_pos[2])
-    obj_high = (.3, .25, self._table_surface_pos[2])
-
-    goal_low = obj_low + np.array([0, -0.194, 0.131])   # NOT USED
-    goal_high = obj_high + np.array([0, -0.194, 0.131]) # NOT USED
-
-    # goal_space = spaces.Box(np.array(goal_low),np.array(goal_high))
     random_reset_space = spaces.Box(
-        np.hstack((obj_low, goal_low)),
-        np.hstack((obj_high, goal_high)),
+        low=np.concatenate((low, np.zeros(3))),
+        high=np.concatenate((high, np.zeros(3))),
     )
-    
-    
+
+
     # ---------------------- Create envs ----------------------
     envs = []
     frankas = []
@@ -132,87 +141,82 @@ def create_envs(
 
 
 def compute_observations(env, env_ids):
-    self = env
-
-    plug_rigid_body_idx = \
-        self.franka_rigid_body_start_idx[env_ids] + self.num_franka_rigid_bodies + 1
-    plug_rigid_body_states = self.rigid_body_states[plug_rigid_body_idx].view(-1, 13)
-    obj_pos = plug_rigid_body_states[:, 0:3]
-    obj_rot = plug_rigid_body_states[:, 3:7]
-
-    multi_env_ids_int32 = (self.franka_actor_idx[env_ids]+2).flatten().to(dtype=torch.int32)
-    plug_wall_pos = self.root_state_tensor[multi_env_ids_int32,:3]
-    plug_wall_rot = self.root_state_tensor[multi_env_ids_int32,3:7]
-
-    # print('target pos: ', self.target_pos[env_ids][0])
-    # print('obj pos: ', obj_pos[0])
-    
-    return torch.cat([
-        obj_pos,
-        obj_rot,
-        plug_wall_pos,
-        plug_wall_rot
-    ], dim=-1)
+    plug_idx = (env.franka_actor_idx[env_ids] + 1).long()
+    socket_idx = plug_idx + 1
+    plug = env.root_state_tensor[plug_idx, :7]
+    grip_offset = plug.new_tensor(GRIP_OFFSET).expand_as(plug[:, :3])
+    grip_pos = plug[:, :3] + quat_apply(plug[:, 3:7], grip_offset)
+    return torch.cat((grip_pos, plug[:, 3:7], env.root_state_tensor[socket_idx, :7]), dim=-1)
 
 
-@torch.jit.script
 def compute_reward(
-    reset_buf, progress_buf, actions, franka_dof_pos, franka_lfinger_pos, franka_rfinger_pos, max_episode_length,
-    init_tcp, target_pos, obj_pos, obj_init_pos, specialized_kwargs
-):
-    # type: (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, float, Tensor, Tensor, Tensor, Tensor, Dict[str,Tensor]) -> Tuple[Tensor, Tensor, Tensor]
-    TARGET_RADIUS = 0.05    
-
-    tcp = (franka_lfinger_pos + franka_rfinger_pos) / 2
-    obj_to_target  = torch.norm(obj_pos - target_pos,dim=-1)
-    in_place_margin = torch.norm(obj_init_pos - target_pos,dim=-1)
-
-    in_place = tolerance(
-        obj_to_target,
-        bounds=(0.0, TARGET_RADIUS),
-        margin=in_place_margin,
+    reset_buf: torch.Tensor,
+    progress_buf: torch.Tensor,
+    actions: torch.Tensor,
+    franka_dof_pos: torch.Tensor,
+    franka_lfinger_pos: torch.Tensor,
+    franka_rfinger_pos: torch.Tensor,
+    max_episode_length: float,
+    init_tcp: torch.Tensor,
+    target_pos: torch.Tensor,
+    object_states: torch.Tensor,
+    obj_init_pos: torch.Tensor,
+    last_rand_vecs: torch.Tensor,
+    rigid_body_states: torch.Tensor,
+    dof_state: torch.Tensor,
+    rb_start_idx: torch.Tensor,
+    dof_start_idx: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    grip_pos = object_states[:, :3]
+    tcp = (franka_lfinger_pos + franka_rfinger_pos) * 0.5
+    reach = tolerance(
+        torch.linalg.vector_norm(grip_pos - tcp, dim=-1),
+        bounds=(0.0, 0.015),
+        margin=torch.linalg.vector_norm(obj_init_pos - init_tcp, dim=-1).clamp_min(0.05),
         sigmoid="long_tail",
     )
-    
-    finger1_dof = franka_dof_pos[:,-2]
-    finger2_dof = -franka_dof_pos[:,-1]
-    # create a normalized 0 to 1 measurement of how open the gripper is, where 1 is fully open and 0 is fully closed
-    tcp_opened = (finger1_dof - finger2_dof) / .08
-    
-    grip_pos = obj_pos.clone()
-    grip_pos[:,0] -= .06
 
-    tcp_to_obj = torch.norm(grip_pos - tcp,dim=-1)
-
-    object_grasped = _gripper_caging_reward(
-        obj_pos,
-        franka_lfinger_pos,
-        franka_rfinger_pos,
-        tcp,
-        init_tcp,
-        actions,
-        obj_init_pos,
-        object_reach_radius=0.0,
-        obj_radius=0.02,
-        pad_success_thresh=0.05,
-        xz_thresh=0.005,
-        medium_density=True
+    # Grasp along the actual finger separation axis under joint control.
+    pad_span = franka_rfinger_pos - franka_lfinger_pos
+    pad_gap = torch.linalg.vector_norm(pad_span, dim=-1)
+    pad_axis = pad_span / pad_gap.clamp_min(1e-6).unsqueeze(-1)
+    offset = grip_pos - tcp
+    lateral = (offset * pad_axis).sum(dim=-1)
+    transverse = torch.linalg.vector_norm(offset - lateral.unsqueeze(-1) * pad_axis, dim=-1)
+    near_center = tolerance(transverse, bounds=(0.0, 0.01), margin=torch.full_like(transverse, 0.04), sigmoid="long_tail")
+    straddles = tolerance(
+        (pad_gap * 0.5 - lateral.abs()),
+        bounds=(0.015, 0.038),
+        margin=torch.full_like(pad_gap, 0.02),
+        sigmoid="long_tail",
     )
-    
-    in_place_and_object_grasped = hamacher_product(
-        object_grasped, in_place
-    )
+    closing = (-actions[:, -1]).clamp(0.0, 1.0)
+    grasp = near_center * straddles * closing
 
-    rewards = in_place_and_object_grasped
-    rewards = torch.where((tcp_to_obj < .02) & (tcp_opened > 0 ) & ((obj_pos[:,2]-.01) > obj_init_pos[:,2]), rewards + 1.0 + 5.0 * in_place, rewards)*.01
+    # Project the prong onto the actual socket axis and test its inner edge.
+    # This works in the socket frame regardless of its orientation on the table.
+    socket_axis = grip_pos.new_tensor(SOCKET_AXIS).expand_as(grip_pos)
+    outward = quat_apply(object_states[:, 10:14], socket_axis)
+    outward_in_plug = quat_rotate_inverse(object_states[:, 3:7], outward)
+    center_from_grip = grip_pos.new_tensor(PRONG_CENTER) - grip_pos.new_tensor(GRIP_OFFSET)
+    center_from_socket = (outward * (grip_pos - object_states[:, 7:10])).sum(dim=-1)
+    prong_center = center_from_socket + (outward_in_plug * center_from_grip).sum(dim=-1)
+    extent = (outward_in_plug.abs() * grip_pos.new_tensor(PRONG_HALF_SIZE)).sum(dim=-1)
+    overlap = SOCKET_FACE_X + EXIT_CLEARANCE - (prong_center - extent)
+    progress = (1.0 - overlap / SEATED_DEPTH).clamp(0.0, 1.0)
 
-    success = obj_to_target < TARGET_RADIUS
-    rewards = torch.where(success, 10, rewards)
+    displacement = grip_pos - obj_init_pos
+    axial = (displacement * outward).sum(dim=-1, keepdim=True)
+    off_axis = torch.linalg.vector_norm(displacement - axial * outward, dim=-1)
+    aligned = tolerance(off_axis, bounds=(0.0, 0.025), margin=torch.full_like(off_axis, 0.05), sigmoid="long_tail")
+    reward = (reach + 2.5 * grasp + 6.0 * progress * aligned) * 0.01
 
-    # Compute resets
-    reset_buf = torch.where((progress_buf >= max_episode_length - 1) | success, torch.ones_like(reset_buf), reset_buf)
+    in_goal = torch.linalg.vector_norm(grip_pos - target_pos, dim=-1) <= SUCCESS_RADIUS
+    success = (overlap <= 0.0) & in_goal
+    reward = torch.where(success, 10.0, reward)
+    reset_buf = torch.logical_or(success, progress_buf >= max_episode_length - 1).to(reset_buf.dtype)
+    return reward, reset_buf, success
 
-    return rewards, reset_buf, success
 
 def reset_env(env, tid, env_ids, random_reset_space):
     self = env
@@ -228,11 +232,15 @@ def reset_env(env, tid, env_ids, random_reset_space):
     elif not self.fixed:
         self.last_rand_vecs[env_ids] = last_rand_vecs
 
-    # headEnd in the plug xml is object init position
-    self.obj_init_pos[env_ids,:3] = self.last_rand_vecs[env_ids,:3] + to_torch([-.11,0,0.024],device=self.device)
-
-    # hole in the plug_wall xml is the target position
-    self.target_pos[env_ids] = self.last_rand_vecs[env_ids,:3] + to_torch([-.02,0,0.131],device=self.device)
+    socket_pos = self.last_rand_vecs[env_ids, :3]
+    rotation = socket_pos.new_tensor(SOCKET_ROTATION).expand(len(env_ids), 4)
+    plug_offset = socket_pos.new_tensor(PLUG_OFFSET).expand_as(socket_pos)
+    plug_pos = socket_pos + quat_apply(rotation, plug_offset)
+    grip_offset = socket_pos.new_tensor(GRIP_OFFSET).expand_as(socket_pos)
+    grip_start = plug_pos + quat_apply(rotation, grip_offset)
+    outward = quat_apply(rotation, socket_pos.new_tensor(SOCKET_AXIS).expand_as(socket_pos))
+    self.obj_init_pos[env_ids] = grip_start
+    self.target_pos[env_ids] = grip_start + OUTWARD_TRAVEL * outward
 
     # reset franka
     pos = tensor_clamp(
@@ -258,13 +266,13 @@ def reset_env(env, tid, env_ids, random_reset_space):
     
     # reset object pose
     obj_multi_env_ids_int32 = (self.franka_actor_idx[env_ids]+1).flatten().to(dtype=torch.int32)
-    self.root_state_tensor[obj_multi_env_ids_int32,:3] = self.last_rand_vecs[env_ids,:3] + to_torch([-.15,0,0],device=self.device)
-    self.root_state_tensor[obj_multi_env_ids_int32,3:7] = to_torch([0,1,0,0],device=self.device)
+    self.root_state_tensor[obj_multi_env_ids_int32,:3] = plug_pos
+    self.root_state_tensor[obj_multi_env_ids_int32,3:7] = rotation
     self.root_state_tensor[obj_multi_env_ids_int32,7:13] = to_torch([0,0,0,0,0,0],device=self.device)
 
     plug_wall_multi_env_ids_int32 = (self.franka_actor_idx[env_ids]+2).flatten().to(dtype=torch.int32)
-    self.root_state_tensor[plug_wall_multi_env_ids_int32,:3] = self.last_rand_vecs[env_ids,:3]
-    self.root_state_tensor[plug_wall_multi_env_ids_int32,3:7] = to_torch([0,0,1,0],device=self.device)
+    self.root_state_tensor[plug_wall_multi_env_ids_int32,:3] = socket_pos
+    self.root_state_tensor[plug_wall_multi_env_ids_int32,3:7] = rotation
 
     self.progress_buf[env_ids] = 0
     self.reset_buf[env_ids] = 0

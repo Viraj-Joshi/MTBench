@@ -1,0 +1,14 @@
+defaults:
+  - meta-world-mt-asymmetric-PPO
+  - _self_
+
+params:
+  algo:
+    name: pcgrad_a2c
+
+  config:
+    name: ${resolve_default:pc_grad,${....experiment}}
+    pcgrad:
+      manipulate_actor_gradient: False
+      manipulate_critic_gradient: True
+      extra_loss_task: False

@@ -28,7 +28,8 @@ do
 			reward_scale=100 \
 			termination_on_success=False \
 			experiment=ppo_simbav2_TE_mt10_rand_scaling_width_${width}_seed_${i} \
-			train=meta-world-mt10-simba-v2-PPO \
+			train=meta-world-mt-simba-v2-PPO \
+			train.params.config.minibatch_size=16384 \
 			seed=$i \
 			wandb_activate=True \
 			wandb_project=IsaacGym \

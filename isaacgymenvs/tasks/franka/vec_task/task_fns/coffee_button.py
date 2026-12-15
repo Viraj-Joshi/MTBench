@@ -5,6 +5,8 @@ import torch
 import numpy as np
 from gym import spaces
 
+from .coffee_reset import COFFEE_ROTATION, MACHINE_MUG_OFFSET, MUG_CENTER_HEIGHT
+
 from isaacgym import gymutil, gymtorch, gymapi
 from isaacgymenvs.utils.torch_jit_utils import to_torch
 from isaacgymenvs.tasks.reward_utils import _gripper_caging_reward, tolerance, hamacher_product
@@ -57,12 +59,11 @@ def create_envs(
     coffee_machine_height = 0
     coffee_machine_button_start_pose = gymapi.Transform()
     coffee_machine_button_start_pose.p = gymapi.Vec3(.22,-.3,self._table_surface_pos[2]+coffee_machine_height/2)
-    coffee_machine_button_start_pose.r = gymapi.Quat( 0, 0, -0.7068252, 0.7073883)
+    coffee_machine_button_start_pose.r = gymapi.Quat(*COFFEE_ROTATION)
     
     # define start pose for mug (will be reset)
-    mug_height = 0
     mug_start_pose = gymapi.Transform()
-    mug_start_pose.p = gymapi.Vec3(.1,-.3,self._table_surface_pos[2]+mug_height/2)
+    mug_start_pose.p = gymapi.Vec3(.1,-.3,self._table_surface_pos[2] + MUG_CENTER_HEIGHT)
     mug_start_pose.r = gymapi.Quat( 0, 0, 0, 1)
 
 
@@ -84,9 +85,10 @@ def create_envs(
     table_thickness = 0.054
 
     # ---------------------- Define goals ----------------------    
-    # obj is used for coffee_machine placement
-    obj_low =  (.2, -.1, self._table_surface_pos[2]+coffee_machine_height/2) 
-    obj_high = (.25, .1, self._table_surface_pos[2]+coffee_machine_height/2) # changed from .3 to .25
+    # The reset vector places the machine. The mug and button follow it.
+    table_z = self._table_surface_pos[2]
+    obj_low = (0.20, -0.10, table_z - 0.001)
+    obj_high = (0.30, 0.10, table_z + 0.001)
     goal_low = (0, 0, 0)
     goal_high = (0, 0 ,0)
 
@@ -166,13 +168,25 @@ def compute_observations(env, env_ids):
     ], dim=-1)
 
 
-@torch.jit.script
 def compute_reward(
-    reset_buf: torch.Tensor, progress_buf: torch.Tensor, actions: torch.Tensor, franka_dof_pos: torch.Tensor,
-    franka_lfinger_pos: torch.Tensor, franka_rfinger_pos: torch.Tensor, max_episode_length: float, 
-    tcp_init: torch.Tensor, target_pos: torch.Tensor, obj_pos: torch.Tensor, obj_init_pos: torch.Tensor, specialized_kwargs: Dict[str,torch.Tensor]
+    reset_buf: torch.Tensor,
+    progress_buf: torch.Tensor,
+    actions: torch.Tensor,
+    franka_dof_pos: torch.Tensor,
+    franka_lfinger_pos: torch.Tensor,
+    franka_rfinger_pos: torch.Tensor,
+    max_episode_length: float,
+    tcp_init: torch.Tensor,
+    target_pos: torch.Tensor,
+    object_states: torch.Tensor,
+    obj_init_pos: torch.Tensor,
+    last_rand_vecs: torch.Tensor,
+    rigid_body_states: torch.Tensor,
+    dof_state: torch.Tensor,
+    rb_start_idx: torch.Tensor,
+    dof_start_idx: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-
+    obj_pos = object_states[:, 0:3]
     tcp = (franka_lfinger_pos + franka_rfinger_pos) / 2
     
     tcp_to_obj = torch.norm(obj_pos - tcp,dim=-1)
@@ -224,7 +238,7 @@ def reset_env(env,tid, env_ids, random_reset_space):
 
     # get obj init pos
     self.obj_init_pos[env_ids] = self.last_rand_vecs[env_ids,:3].clone()
-    self.obj_init_pos[env_ids,0] += -.22
+    self.obj_init_pos[env_ids,0] -= MACHINE_MUG_OFFSET
     self.obj_init_pos[env_ids,2] += .3
     
     # the target is just the obj init pos plus the coffee_machine button pressed along the x-axis (+.03)
@@ -258,9 +272,10 @@ def reset_env(env,tid, env_ids, random_reset_space):
     self.root_state_tensor[coffee_machine_multi_env_ids_int32,:3] = self.last_rand_vecs[env_ids,:3]
 
     mug_multi_env_ids_int32 = (self.franka_actor_idx[env_ids]+2).flatten().to(dtype=torch.int32)
-    self.root_state_tensor[mug_multi_env_ids_int32,:3] = self.obj_init_pos[env_ids] + to_torch([-.15,0,0],device=self.device)
-    self.root_state_tensor[mug_multi_env_ids_int32,2] = self._table_surface_pos[2] + .005  
-    self.root_state_tensor[mug_multi_env_ids_int32,3:7] = to_torch([0, 0, 0.7071068, 0.7071068], device=self.device)
+    self.root_state_tensor[mug_multi_env_ids_int32,:3] = (
+        self.last_rand_vecs[env_ids,:3] + to_torch([-MACHINE_MUG_OFFSET, 0.0, MUG_CENTER_HEIGHT], device=self.device)
+    )
+    self.root_state_tensor[mug_multi_env_ids_int32,3:7] = to_torch(COFFEE_ROTATION, device=self.device)
     self.root_state_tensor[mug_multi_env_ids_int32,7:13] = to_torch([0,0,0,0,0,0],device=self.device)
 
     actor_multi_env_ids_int32 = torch.cat((coffee_machine_multi_env_ids_int32,mug_multi_env_ids_int32),dim=-1)

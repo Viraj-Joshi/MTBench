@@ -10,6 +10,8 @@ from isaacgymenvs.utils.torch_jit_utils import to_torch
 from isaacgymenvs.tasks.reward_utils import _gripper_caging_reward, tolerance, hamacher_product
 from isaacgymenvs.utils.torch_jit_utils import tensor_clamp, to_torch
 
+from .reset_sampling import sample_separated_reset
+
 
 def create_envs(
         env, num_envs, spacing, num_per_row,
@@ -45,9 +47,9 @@ def create_envs(
     cylinder_start_pose.r = gymapi.Quat(0.0, 0.0, 0.0, 1.0)
 
     # define start pose for wall (will NOT be reset)
-    wall_height = .06
+    wall_height = .12
     wall_start_pose = gymapi.Transform()
-    wall_start_pose.p = gymapi.Vec3(.15, 0, self._table_surface_pos[2]+wall_height/2)
+    wall_start_pose.p = gymapi.Vec3(.15, -.10, self._table_surface_pos[2]+wall_height/2)
     wall_start_pose.r = gymapi.Quat(0, 0, 0.7071068, 0.7071068 )
     
     
@@ -67,11 +69,12 @@ def create_envs(
     
     # ---------------------- Define goals ----------------------
     # obj is used by cylinder, goal for target pos
+    # The original spawn range leaves the open Franka hand room beside the wall.
     obj_low = (-.05, -.05, self._table_surface_pos[2]+cylinder_height/2)
     obj_high = (0, .05, self._table_surface_pos[2]+cylinder_height/2)
 
-    goal_low =  (.19, -.05, self._table_surface_pos[2] + .05) # modified from meta-world in x due to franka reach limitation (cannot reach beyond .27)
-    goal_high = (.23,  .05, self._table_surface_pos[2] + .25)
+    goal_low = (0.25, -.05, self._table_surface_pos[2] + .05)
+    goal_high = (0.30, .05, self._table_surface_pos[2] + .30)
 
     # goal_space = spaces.Box(np.array(goal_low),np.array(goal_high))
     random_reset_space = spaces.Box(
@@ -147,13 +150,25 @@ def compute_observations(env, env_ids):
     ], dim=-1)
 
 
-@torch.jit.script
 def compute_reward(
-        reset_buf: torch.Tensor, progress_buf: torch.Tensor, actions: torch.Tensor, franka_dof_pos: torch.Tensor,
-        franka_lfinger_pos: torch.Tensor, franka_rfinger_pos: torch.Tensor, max_episode_length: float,
-        tcp_init: torch.Tensor, target_pos: torch.Tensor, obj: torch.Tensor, obj_init_pos: torch.Tensor, specialized_kwargs: Dict[str,torch.Tensor]
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-
+    reset_buf: torch.Tensor,
+    progress_buf: torch.Tensor,
+    actions: torch.Tensor,
+    franka_dof_pos: torch.Tensor,
+    franka_lfinger_pos: torch.Tensor,
+    franka_rfinger_pos: torch.Tensor,
+    max_episode_length: float,
+    tcp_init: torch.Tensor,
+    target_pos: torch.Tensor,
+    object_states: torch.Tensor,
+    obj_init_pos: torch.Tensor,
+    last_rand_vecs: torch.Tensor,
+    rigid_body_states: torch.Tensor,
+    dof_state: torch.Tensor,
+    rb_start_idx: torch.Tensor,
+    dof_start_idx: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    obj = object_states[:, 0:3]
     TARGET_RADIUS = 0.05
 
     tcp = (franka_lfinger_pos + franka_rfinger_pos) / 2
@@ -164,8 +179,16 @@ def compute_reward(
     finger2_dof = -franka_dof_pos[:, -1]
     tcp_opened = (finger1_dof - finger2_dof) / .08
 
+    # Lift grasp target 3.5cm overhead while horizontally off-center (xy > 2.5cm) so the leading +X finger
+    # clears the 4cm-tall cylinder from above instead of bulldozing it sideways into the wall;
+    # smoothly drops to the exact cylinder center inside xy <= 2.5cm (strictly monotonic approach).
+    xy_to_obj = torch.norm(tcp[:, :2] - obj[:, :2], dim=-1)
+    hover_offset = 0.035 * torch.clamp((xy_to_obj - 0.025) / 0.035, 0.0, 1.0)
+    grasp_target = obj.clone()
+    grasp_target[:, 2] = obj[:, 2] + hover_offset
+
     object_grasped = _gripper_caging_reward(
-        obj,
+        grasp_target,
         franka_lfinger_pos,
         franka_rfinger_pos,
         tcp,
@@ -176,52 +199,55 @@ def compute_reward(
         obj_radius=0.015,
         pad_success_thresh=0.05,
         xz_thresh=0.005,
-        medium_density=True
+        medium_density=True,
+        use_gripper_axis=True,
     )
 
-    past_wall = obj[:, 0] >= 0.15
+    wall_x = object_states[:, 7]
+    wall_top = object_states[:, 9] + 0.06
+    # Release the lift requirement after the cylinder clears the far wall face.
+    past_wall_frac = torch.clamp((obj[:, 0] - (wall_x + 0.015)) / 0.025, 0.0, 1.0)
 
-    # Safe wall clearance height
-    wall_clear_z = obj_init_pos[:, 2] + 0.25
+    # Discourage knocking/pushing the unlifted cylinder forward into the wall before grasping
+    # (if pushed to x ~ 0.10-0.12 on the table, open fingers collide with the wall and cannot grasp it).
+    push_slip = torch.clamp(obj[:, 0] - obj_init_pos[:, 0] - 0.015, min=0.0)
+    clean_grasp = object_grasped * torch.exp(-15.0 * push_slip)
 
-    # The target's Z height dynamically raises up to clear the wall based on X progress
-    peak_x = 0.12  # peak just before the wall (0.15) to ensure maximum height during crossing
-    dx = torch.abs(obj[:, 0] - peak_x)
-    
-    # A Gaussian bump in Z height centered around the wall. 
-    # At the wall, target Z = wall_clear_z. Far from wall, target Z = real target_z.
-    z_bump = torch.clamp(wall_clear_z - target_pos[:, 2], min=0.0)
-    dynamic_targ_z = target_pos[:, 2] + z_bump * torch.exp(-40.0 * dx**2)
-    
-    dynamic_target = target_pos.clone()
-    dynamic_target[:, 2] = dynamic_targ_z
+    # Lift the cylinder's bottom past the wall top, with 2 cm of clearance.
+    dz = obj[:, 2] - obj_init_pos[:, 2]
+    clear_height = torch.clamp(wall_top + 0.04 - obj_init_pos[:, 2], min=0.04)
+    raw_height = 0.5 * torch.clamp(dz / 0.04, 0.0, 1.0) + 0.5 * torch.clamp(dz / clear_height, 0.0, 1.0)
+    height_bonus = torch.maximum(raw_height, past_wall_frac)
+    z_gate = torch.maximum(
+        torch.clamp((dz - 0.02) / (clear_height - 0.02), 0.0, 1.0),
+        past_wall_frac,
+    )
 
-    # Distance is simply the L2 norm to the dynamic target
-    path_dist = torch.norm(obj - dynamic_target, dim=-1)
+    # Monotonic X progress across the wall + tight-bound 3D tolerance to the true target_pos
+    # (inner bound 0.02 < TARGET_RADIUS=0.05 keeps gradient strong well inside the goal).
+    x_span = torch.clamp(target_pos[:, 0] - obj_init_pos[:, 0], min=0.05)
+    x_progress = torch.clamp((obj[:, 0] - obj_init_pos[:, 0]) / x_span, 0.0, 1.0)
 
-    # Initial distance (with dynamic target starting near its peak due to starting position)
-    init_dx = torch.abs(obj_init_pos[:, 0] - peak_x)
-    init_dynamic_targ_z = target_pos[:, 2] + z_bump * torch.exp(-40.0 * init_dx**2)
-    init_dynamic_target = target_pos.clone()
-    init_dynamic_target[:, 2] = init_dynamic_targ_z
-    init_path_dist = torch.norm(obj_init_pos - init_dynamic_target, dim=-1)
+    in_place_margin = torch.clamp(torch.norm(obj_init_pos - target_pos, dim=-1), min=0.05)
+    in_place = tolerance(obj_to_target, bounds=(0.0, 0.02), margin=in_place_margin, sigmoid="long_tail")
+    fine_place = tolerance(
+        obj_to_target,
+        bounds=(0.0, 0.015),
+        margin=torch.full_like(obj_to_target, 0.08),
+        sigmoid="gaussian",
+    )
 
-    in_place = tolerance(path_dist, bounds=(0.0, TARGET_RADIUS), margin=init_path_dist, sigmoid="long_tail")
+    lifted = (tcp_to_obj < 0.04) & (tcp_opened > 0.02) & (dz > 0.01)
 
-    lifted = (tcp_to_obj < 0.04) & (tcp_opened > 0) & ((obj[:, 2] - .01) > obj_init_pos[:, 2])
-
-    # Base lifting bonus (active everywhere)
-    height_bonus = torch.clamp((obj[:, 2] - obj_init_pos[:, 2]) / 0.06, 0.0, 1.0)
-
-    rewards = object_grasped
+    rewards = clean_grasp
     rewards = torch.where(
         lifted,
-        object_grasped + 1.0 + 3.0 * height_bonus + 5.0 * in_place,
-        rewards
+        object_grasped + 1.0 + 3.0 * height_bonus + z_gate * (2.0 * x_progress + 5.0 * in_place),
+        rewards,
     ) * .01
 
     success = obj_to_target < TARGET_RADIUS
-    rewards = torch.where(success, 50.0, rewards)
+    rewards = torch.where(success, 40.0 + 5.0 * fine_place, rewards)
 
     # Compute resets
     reset_buf = torch.where((progress_buf >= max_episode_length - 1) | success, torch.ones_like(reset_buf), reset_buf)
@@ -232,16 +258,7 @@ def compute_reward(
 def reset_env(env, tid, env_ids, random_reset_space):
     self = env
     
-    last_rand_vecs = to_torch(np.random.uniform(
-        random_reset_space.low,
-        random_reset_space.high,
-        size=(len(env_ids), random_reset_space.low.size),
-    ).astype(np.float64), device=self.device)
-
-    if torch.all(self.last_rand_vecs[env_ids]==0) and self.fixed:
-        self.last_rand_vecs[env_ids] = last_rand_vecs
-    elif not self.fixed:
-        self.last_rand_vecs[env_ids] = last_rand_vecs
+    sample_separated_reset(self, env_ids, random_reset_space)
 
     self.target_pos[env_ids] = to_torch(self.last_rand_vecs[env_ids,3:],device=self.device)
     self.obj_init_pos[env_ids] =  to_torch(self.last_rand_vecs[env_ids,:3],device=self.device)

@@ -74,8 +74,9 @@ def create_envs(
     # define goals
     goal_low = (0, 0, 0)
     goal_high = (0, 0, 0)
-    obj_low = (.3, -.1, self._table_surface_pos[2]+drawer_height/2)
-    obj_high = (.3, .1, self._table_surface_pos[2]+drawer_height/2)
+    # Give the rear of the drawer housing clearance at the tabletop edge.
+    obj_low = (0.295, -.1, self._table_surface_pos[2]+drawer_height/2)
+    obj_high = (0.295, .1, self._table_surface_pos[2]+drawer_height/2)
 
     goal_space = spaces.Box(np.array(goal_low),np.array(goal_high))
     random_reset_space = spaces.Box(
@@ -138,7 +139,8 @@ def compute_observations(env, env_ids):
     target_rigid_body_idx = \
         self.franka_rigid_body_start_idx[env_ids] + self.num_franka_rigid_bodies + 4
     target_rigid_body_states = self.rigid_body_states[target_rigid_body_idx].view(-1, 13)
-    obj_pos = target_rigid_body_states[:, 0:3] + to_torch([0,0,0.02],device=self.device)
+    obj_pos = target_rigid_body_states[:, 0:3].clone()
+    obj_pos[:, 2] += 0.02
     obj_quat = target_rigid_body_states[:, 3:7]
       
     return torch.cat([
@@ -150,14 +152,25 @@ def compute_observations(env, env_ids):
     ], dim=-1)
 
 
-@torch.jit.script
 def compute_reward(
-    reset_buf: torch.Tensor, progress_buf: torch.Tensor, actions: torch.Tensor, franka_dof_pos: torch.Tensor,
-    franka_lfinger_pos: torch.Tensor, franka_rfinger_pos: torch.Tensor, max_episode_length: float, 
-    tcp_init: torch.Tensor, target_pos: torch.Tensor, drawer_pos: torch.Tensor, obj_init_pos: torch.Tensor, specialized_kwargs: Dict[str,torch.Tensor]
+    reset_buf: torch.Tensor,
+    progress_buf: torch.Tensor,
+    actions: torch.Tensor,
+    franka_dof_pos: torch.Tensor,
+    franka_lfinger_pos: torch.Tensor,
+    franka_rfinger_pos: torch.Tensor,
+    max_episode_length: float,
+    tcp_init: torch.Tensor,
+    target_pos: torch.Tensor,
+    object_states: torch.Tensor,
+    obj_init_pos: torch.Tensor,
+    last_rand_vecs: torch.Tensor,
+    rigid_body_states: torch.Tensor,
+    dof_state: torch.Tensor,
+    rb_start_idx: torch.Tensor,
+    dof_start_idx: torch.Tensor,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-
-    scale = specialized_kwargs['scale']
+    drawer_pos = object_states[:, 0:3]
     tcp = (franka_lfinger_pos + franka_rfinger_pos) / 2
 
     handle_error = torch.norm(drawer_pos - target_pos, dim=-1)
@@ -177,8 +190,8 @@ def compute_reward(
     # that the reward in the Z direction is small enough that the agent
     # will be willing to explore raising a finger above the handle, hook it,
     # and drop back down to re-gain Z reward
-    gripper_error = torch.norm((drawer_pos - tcp)*scale,dim=-1)
-    gripper_error_init = torch.norm((handle_pos_init - tcp_init)*scale,dim=-1)
+    gripper_error = torch.norm((drawer_pos - tcp),dim=-1)
+    gripper_error_init = torch.norm((handle_pos_init - tcp_init),dim=-1)
 
     reward_for_caging = tolerance(
         gripper_error,

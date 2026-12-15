@@ -35,11 +35,10 @@
             <geom material="plug_gold" mesh="plug" pos="-0.04 0.015 0.0"/>
             <geom material="plug_black" euler="0 1.57 0" pos="0.025 0.0 -0.0" size="0.025 .025 0.035" type="box"/>
 
-            <geom class="plug_col" pos="-0.035 0 0" size="0.03" type="sphere" mass=".05" rgba="0.8 0 0 1"/>
+            <!-- The blades fit between the socket's upper and lower colliders. -->
+            <geom class="plug_col" pos="-0.035 0 0" size="0.029 0.015 0.020" type="box" mass=".01"/>
             <geom class="plug_col" euler="0 1.57 0" pos="0.025 0.0 -0.0" size="0.025 .025 0.035" type="box" mass=".01"/>
 
-            <body name="pegHead" pos="-0.04 0 0"></body>
-            <body name="pegEnd" pos="0.04 0 0"></body>
         </body>
        
     </worldbody>

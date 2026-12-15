@@ -91,9 +91,11 @@ def create_envs(
     print("num object dofs: ", num_object_dofs)
     
     # ---------------------- Define goals ----------------------
-    # obj is for cylinder and goal is for target
-    obj_low =  (.15, 0, _table_surface_pos[2])
-    obj_high = (.15, 0, _table_surface_pos[2])
+    # obj is for cylinder (resting on hole floor at table_pos[2] + cylinder_height/2 = 1.020,
+    # matching Farama's +0.02 m) and goal is for target
+    obj_rest_z = table_pos[2] + cylinder_height / 2
+    obj_low =  (.15, 0, obj_rest_z)
+    obj_high = (.15, 0, obj_rest_z)
 
     goal_low =  (0.0, -0.1, _table_surface_pos[2]+.15) # change -.1 --> 0 due to franka differences from franka
     goal_high = (0.1,  0.1, _table_surface_pos[2]+.3) # change  0 ---> 0.1 due to franka differences from franka
@@ -173,13 +175,25 @@ def compute_observations(env, env_ids):
         torch.zeros_like(obj_rot),
     ], dim=-1)
 
-@torch.jit.script
 def compute_reward(
-        reset_buf: torch.Tensor, progress_buf: torch.Tensor, actions: torch.Tensor, franka_dof_pos: torch.Tensor,
-        franka_lfinger_pos: torch.Tensor, franka_rfinger_pos: torch.Tensor, max_episode_length: float, 
-        tcp_init: torch.Tensor, target_pos: torch.Tensor, obj_pos: torch.Tensor, obj_init_pos: torch.Tensor, specialized_kwargs: Dict[str,torch.Tensor]
-    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    
+    reset_buf: torch.Tensor,
+    progress_buf: torch.Tensor,
+    actions: torch.Tensor,
+    franka_dof_pos: torch.Tensor,
+    franka_lfinger_pos: torch.Tensor,
+    franka_rfinger_pos: torch.Tensor,
+    max_episode_length: float,
+    tcp_init: torch.Tensor,
+    target_pos: torch.Tensor,
+    object_states: torch.Tensor,
+    obj_init_pos: torch.Tensor,
+    last_rand_vecs: torch.Tensor,
+    rigid_body_states: torch.Tensor,
+    dof_state: torch.Tensor,
+    rb_start_idx: torch.Tensor,
+    dof_start_idx: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    obj_pos = object_states[:, 0:3]
     TARGET_RADIUS = 0.05
     TABLE_Z = 1.0325 # 1.0325 .9045 works better why???
 
@@ -214,29 +228,38 @@ def compute_reward(
         tcp_init,
         actions,
         obj_init_pos,
-        object_reach_radius=0.0,
-        obj_radius=0.02,
+        object_reach_radius=0.01,
+        obj_radius=0.015,
         pad_success_thresh=0.05,
         xz_thresh=0.005,
-        medium_density=True
+        desired_gripper_effort=1.0,
+        medium_density=True,
+        use_gripper_axis=True,
     )
 
     in_place = tolerance(
         obj_to_target, 
-        bounds=(0.0, 0.02), 
+        bounds=(0.0, TARGET_RADIUS), 
         margin=in_place_margin, 
-        sigmoid="long_tail"
+        sigmoid="linear",
+        value_at_margin=0.0,
     )
 
-    rewards = hamacher_product(object_grasped, in_place)
-    
     near_object = tcp_to_obj < .04
-    pinched_without_obj = tcp_opened < .33
-    lifted = (obj_pos[:,2] -.02) > obj_init_pos[:,2]
+    holding = near_object & (tcp_opened > 0)
+    lift = torch.clamp((obj_pos[:, 2] - obj_init_pos[:, 2]) / 0.05, 0.0, 1.0)
+    lifted = (obj_pos[:,2] -.005) > obj_init_pos[:,2]
 
-    # increase reward when properly grabbed obj
-    grasp_success = near_object & lifted & (~pinched_without_obj)
-    rewards = torch.where(grasp_success, rewards + 1.0 + 5.0 * hamacher_product(in_place, above_floor), rewards) * .01
+    rewards = (
+        0.1 * object_grasped
+        + hamacher_product(object_grasped, in_place)
+        + torch.where(holding, 1.0 * lift, torch.zeros_like(lift))
+    )
+
+    # Scale dense shaping by 0.005 so max 200-step farming (~590) stays well below the
+    # terminal success bonus (10.0 -> 1000), while giving a strong reach+lift+carry gradient.
+    grasp_success = holding & lifted
+    rewards = torch.where(grasp_success, rewards + 0.5 + 5.0 * in_place, rewards) * .005
 
     success = obj_to_target < TARGET_RADIUS
     rewards = torch.where(success, 10, rewards)

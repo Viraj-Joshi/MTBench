@@ -127,30 +127,48 @@ def compute_observations(env, env_ids):
     ], dim=-1)
 
 
-@torch.jit.script
 def compute_reward(
-    reset_buf, progress_buf, actions, franka_dof_pos, franka_lfinger_pos, franka_rfinger_pos, max_episode_length,
-    tcp_init, target_pos, obj_pos, obj_init_pos, specialized_kwargs
-):
-     # type: (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, float, Tensor, Tensor, Tensor, Tensor, Dict[str,Tensor]) -> Tuple[Tensor, Tensor, Tensor]
-
+    reset_buf: torch.Tensor,
+    progress_buf: torch.Tensor,
+    actions: torch.Tensor,
+    franka_dof_pos: torch.Tensor,
+    franka_lfinger_pos: torch.Tensor,
+    franka_rfinger_pos: torch.Tensor,
+    max_episode_length: float,
+    tcp_init: torch.Tensor,
+    target_pos: torch.Tensor,
+    object_states: torch.Tensor,
+    obj_init_pos: torch.Tensor,
+    last_rand_vecs: torch.Tensor,
+    rigid_body_states: torch.Tensor,
+    dof_state: torch.Tensor,
+    rb_start_idx: torch.Tensor,
+    dof_start_idx: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    obj_pos = object_states[:, 0:3]
     TARGET_RADIUS = 0.05    
 
     tcp = (franka_lfinger_pos + franka_rfinger_pos) / 2
 
-    tcp_to_target = torch.norm(tcp-target_pos,dim=-1)
-    in_place_margin = torch.norm(tcp_init - target_pos,dim=-1)
+    tcp_to_target = torch.norm(tcp - target_pos, dim=-1)
+    in_place_margin = torch.clamp(torch.norm(tcp_init - target_pos, dim=-1), min=0.05)
     in_place = tolerance(
         tcp_to_target,
-        bounds=(0.0, TARGET_RADIUS),
+        bounds=(0.0, 0.01),
         margin=in_place_margin,
         sigmoid="long_tail",
     )
+    fine_place = tolerance(
+        tcp_to_target,
+        bounds=(0.0, 0.01),
+        margin=torch.full_like(tcp_to_target, 0.08),
+        sigmoid="gaussian",
+    )
 
-    rewards = in_place * .01
+    rewards = (in_place + fine_place) * .05
 
     success = tcp_to_target <= TARGET_RADIUS
-    rewards = torch.where(success, 10, rewards)
+    rewards = torch.where(success, 10.0 + 2.0 * fine_place, rewards)
 
     # reset upon success or max_iterations reached
     reset_buf = torch.where(success | (progress_buf >= max_episode_length - 1), torch.ones_like(reset_buf), reset_buf)

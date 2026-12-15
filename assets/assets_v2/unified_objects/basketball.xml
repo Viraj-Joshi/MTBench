@@ -36,12 +36,11 @@
     </default>
 
     <worldbody>
-        <body name="bsktball" pos="0 0 0">
-            <body childclass="basketball_base" name="basketball">
-                <geom material="bskt_black" mesh="basketballinner"/>
-                <geom material="bskt_orange" mesh="basketballouter"/>
-                <geom name="objGeom" class="basketball_col" pos="0 0 0" size="0.02 0.02 0.02" type="box" mass=".1"/>
-            </body>
+        <!-- A single rigid body avoids spurious GPU PhysX contacts with the fingertip box. -->
+        <body name="bsktball" pos="0 0 0" childclass="basketball_base">
+            <geom material="bskt_black" mesh="basketballinner"/>
+            <geom material="bskt_orange" mesh="basketballouter"/>
+            <geom name="objGeom" class="basketball_col" pos="0 0 0" size="0.03" type="sphere" mass=".1"/>
         </body>
     </worldbody>
 </mujoco>

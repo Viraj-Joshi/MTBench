@@ -10,6 +10,8 @@ from isaacgymenvs.utils.torch_jit_utils import to_torch
 from isaacgymenvs.tasks.reward_utils import _gripper_caging_reward, tolerance, hamacher_product
 from isaacgymenvs.utils.torch_jit_utils import tensor_clamp, to_torch
 
+from .reset_sampling import sample_separated_reset
+
 
 def create_envs(
         env, num_envs, spacing, num_per_row,
@@ -57,8 +59,8 @@ def create_envs(
     obj_low = (0, -.1, self._table_surface_pos[2]+cylinder_height/2)
     obj_high = (.1, .1, self._table_surface_pos[2]+cylinder_height/2)
 
-    goal_low = (.1, -.1, self._table_surface_pos[2]+.05)
-    goal_high = (.2, .1, self._table_surface_pos[2]+.3)
+    goal_low = (.2, -.1, self._table_surface_pos[2]+.05)
+    goal_high = (.3, .1, self._table_surface_pos[2]+.3)
 
     # goal_space = spaces.Box(np.array(goal_low),np.array(goal_high))
     random_reset_space = spaces.Box(
@@ -128,12 +130,25 @@ def compute_observations(env, env_ids):
     ], dim=-1)
 
 
-@torch.jit.script
 def compute_reward(
-    reset_buf, progress_buf, actions, franka_dof_pos, franka_lfinger_pos, franka_rfinger_pos, max_episode_length,
-    tcp_init, target_pos, obj_pos, obj_init_pos, specialized_kwargs
-):
-     # type: (Tensor, Tensor, Tensor, Tensor, Tensor, Tensor, float, Tensor, Tensor, Tensor, Tensor, Dict[str,Tensor]) -> Tuple[Tensor, Tensor, Tensor]
+    reset_buf: torch.Tensor,
+    progress_buf: torch.Tensor,
+    actions: torch.Tensor,
+    franka_dof_pos: torch.Tensor,
+    franka_lfinger_pos: torch.Tensor,
+    franka_rfinger_pos: torch.Tensor,
+    max_episode_length: float,
+    tcp_init: torch.Tensor,
+    target_pos: torch.Tensor,
+    object_states: torch.Tensor,
+    obj_init_pos: torch.Tensor,
+    last_rand_vecs: torch.Tensor,
+    rigid_body_states: torch.Tensor,
+    dof_state: torch.Tensor,
+    rb_start_idx: torch.Tensor,
+    dof_start_idx: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    obj_pos = object_states[:, 0:3]
     TARGET_RADIUS = 0.05    
 
     tcp = (franka_lfinger_pos + franka_rfinger_pos) / 2
@@ -143,8 +158,8 @@ def compute_reward(
 
     in_place = tolerance(
         obj_to_target,
-        bounds=(0.0, TARGET_RADIUS),
-        margin=in_place_margin,
+        bounds=(0.0, 0.02),
+        margin=torch.clamp(in_place_margin, min=0.05),
         sigmoid="long_tail",
     )
     
@@ -153,8 +168,15 @@ def compute_reward(
     # create a normalized 0 to 1 measurement of how open the gripper is, where 1 is fully open and 0 is fully closed
     tcp_opened = (finger1_dof - finger2_dof) / .08
 
+    # Lift grasp target 3.5cm overhead while horizontally off-center (xy > 2.5cm) so the leading finger
+    # clears the 4cm-tall cylinder from above instead of knocking it sideways.
+    xy_to_obj = torch.norm(tcp[:, :2] - obj_pos[:, :2], dim=-1)
+    hover_offset = 0.035 * torch.clamp((xy_to_obj - 0.025) / 0.035, 0.0, 1.0)
+    grasp_target = obj_pos.clone()
+    grasp_target[:, 2] = obj_pos[:, 2] + hover_offset
+
     object_grasped = _gripper_caging_reward(
-        obj_pos,
+        grasp_target,
         franka_lfinger_pos,
         franka_rfinger_pos,
         tcp,
@@ -165,14 +187,27 @@ def compute_reward(
         obj_radius=0.015,
         pad_success_thresh=0.05,
         xz_thresh=0.005,
-        medium_density=True
+        medium_density=True,
+        use_gripper_axis=True,
     )
     in_place_and_object_grasped = hamacher_product(
         object_grasped, in_place
     )
 
-    rewards = in_place_and_object_grasped
-    rewards = torch.where((tcp_to_obj < .02) & (tcp_opened > 0 ) & ((obj_pos[:,2]-.01) > obj_init_pos[:,2]), rewards + 1.0 + 5.0 * in_place, rewards)*.01
+    # Discourage knocking the unlifted cylinder sideways before grasping.
+    push_slip = torch.clamp(torch.norm(obj_pos[:, :2] - obj_init_pos[:, :2], dim=-1) - 0.015, min=0.0)
+    clean_grasp = object_grasped * torch.exp(-10.0 * push_slip)
+
+    holding = (tcp_to_obj < .04) & (tcp_opened > 0)
+    lift = torch.clamp((obj_pos[:, 2] - obj_init_pos[:, 2]) / 0.05, 0.0, 1.0)
+    lifted = holding & ((obj_pos[:, 2] - .005) > obj_init_pos[:, 2])
+
+    rewards = (
+        0.5 * clean_grasp
+        + in_place_and_object_grasped
+        + torch.where(holding, 1.0 * lift, torch.zeros_like(lift))
+    )
+    rewards = torch.where(lifted, rewards + 1.0 + 5.0 * in_place, rewards) * .01
 
     success = obj_to_target < TARGET_RADIUS
     rewards = torch.where(success, 10, rewards)
@@ -184,44 +219,7 @@ def compute_reward(
 
 def reset_env(env, tid, env_ids, random_reset_space):
     self = env
-    # if self.ml_one_enabled:
-    #         # compute set of random train/test tasks from parameterized space for the first time
-    #         if torch.all(self.last_rand_vecs==0):
-    #             self.all_train_tasks = []
-    #             self.all_test_tasks = []
-    #             for i in range(50):
-    #                 self.all_train_tasks.append(to_torch(np.random.uniform(
-    #                                                                 random_reset_space.low,
-    #                                                                 random_reset_space.high,
-    #                                                                 size=random_reset_space.low.size,
-    #                                                             ).astype(np.float64),device=self.device))
-    #                 self.all_test_tasks.append(to_torch(np.random.uniform(
-    #                                                                     random_reset_space.low,
-    #                                                                     random_reset_space.high,
-    #                                                                     size=random_reset_space.low.size,
-    #                                                                 ).astype(np.float64),device=self.device))
-
-    #             self.last_rand_vecs[env_ids] = self.all_train_tasks[0] # placeholder to avoid spike in recording statistics
-    #     else:
-    #         if torch.all(self.last_rand_vecs[env_ids]==0) or not self.fixed:
-    #             self.last_rand_vecs[env_ids] = to_torch(np.random.uniform(
-    #                 random_reset_space.low,
-    #                 random_reset_space.high,
-    #                 size=random_reset_space.low.size,
-    #             ).astype(np.float64),device=self.device)
-
-    last_rand_vecs = to_torch(np.random.uniform(
-        random_reset_space.low,
-        random_reset_space.high,
-        size=(len(env_ids), random_reset_space.low.size),
-    ).astype(np.float64), device=self.device)
-
-    # Fixed mode: Samples once on first reset, then preserves those values
-    if torch.all(self.last_rand_vecs[env_ids]==0) and self.fixed:
-        self.last_rand_vecs[env_ids] = last_rand_vecs
-    # Random mode: Samples on every reset
-    elif not self.fixed:
-        self.last_rand_vecs[env_ids] = last_rand_vecs
+    sample_separated_reset(self, env_ids, random_reset_space)
 
     self.target_pos[env_ids] = self.last_rand_vecs[env_ids,3:]
     self.obj_init_pos[env_ids] =  self.last_rand_vecs[env_ids,:3]

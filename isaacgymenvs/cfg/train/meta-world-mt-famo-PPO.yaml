@@ -1,0 +1,16 @@
+defaults:
+  - meta-world-mt-asymmetric-PPO
+  - _self_
+
+params:
+  algo:
+    name: famo_a2c
+
+  config:
+    name: ${resolve_default:famo_ppo,${....experiment}}
+    lr_schedule: adaptive
+    famo:
+      gamma: 1e-3
+      w_lr: 1e-3
+      epsilon: 1e-2
+      norm_w_grad: True

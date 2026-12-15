@@ -1,0 +1,30 @@
+defaults:
+  - meta-world-mt-base-PPO
+  - _self_
+
+params:
+  network:
+    name: asymmetric_a2c
+    multi_head: False
+    actor:
+      units: [256, 128, 64]
+      activation: elu
+      d2rl: False
+      initializer:
+        name: default
+      regularizer:
+        name: None
+    critic:
+      units: ${.....units}
+      activation: elu
+      d2rl: False
+      initializer:
+        name: default
+      regularizer:
+        name: None
+
+  config:
+    mixed_precision: True
+    save_frequency: 5000
+    learn_task_embedding: ${....learn_task_embedding}
+    task_embedding_dim: 32
